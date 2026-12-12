@@ -110,13 +110,17 @@ def key_event(vk: int, flags: int = 0) -> INPUT:
 
 def type_text(text: str) -> None:
     for char in text:
-        code = ord(char)
-        send_inputs(
-            [
-                INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None))),
-                INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None))),
-            ]
-        )
+        # UTF-16 code units: chars outside the BMP (emoji, rare CJK) need the
+        # surrogate pair, or wScan (a WORD) truncates them.
+        raw = char.encode("utf-16-le")
+        for i in range(0, len(raw), 2):
+            code = int.from_bytes(raw[i:i + 2], "little")
+            send_inputs(
+                [
+                    INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None))),
+                    INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None))),
+                ]
+            )
         time.sleep(0.02)
 
 
@@ -489,9 +493,11 @@ def main() -> int:
                         finished = True
                         break
 
-        if finished and args.type_after:
-            time.sleep(0.4)
-            type_text(args.type_after)
+        if finished:
+            if args.type_after:
+                time.sleep(0.4)
+                type_text(args.type_after)
+                time.sleep(0.2)
             if args.press_enter:
                 time.sleep(0.2)
                 press_enter()

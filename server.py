@@ -514,26 +514,36 @@ def _key(vk: int, up: bool = False) -> INPUT:
     )
 
 
+def _unicode_units(ch: str) -> list[int]:
+    """UTF-16 code units for ch; non-BMP chars (emoji, rare CJK) use two."""
+    raw = ch.encode("utf-16-le")
+    return [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+
+
 def _unicode_pair(ch: str) -> list[INPUT]:
-    code = ord(ch)
-    return [
-        INPUT(
-            type=INPUT_KEYBOARD,
-            u=_INPUTUNION(
-                ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
-            ),
-        ),
-        INPUT(
-            type=INPUT_KEYBOARD,
-            u=_INPUTUNION(
-                ki=KEYBDINPUT(
-                    wVk=0, wScan=code,
-                    dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                    time=0, dwExtraInfo=None,
-                )
-            ),
-        ),
-    ]
+    inputs: list[INPUT] = []
+    for code in _unicode_units(ch):
+        inputs.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                u=_INPUTUNION(
+                    ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
+                ),
+            )
+        )
+        inputs.append(
+            INPUT(
+                type=INPUT_KEYBOARD,
+                u=_INPUTUNION(
+                    ki=KEYBDINPUT(
+                        wVk=0, wScan=code,
+                        dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
+                        time=0, dwExtraInfo=None,
+                    )
+                ),
+            )
+        )
+    return inputs
 
 
 def _resolve_key(token: str) -> int:
@@ -1293,6 +1303,18 @@ def dexter_act(
     height around the target instead.
     type_after / press_enter type text after the click.
     """
+    area = (x, y, width, height)
+    if window and any(v is not None for v in area):
+        raise ValueError("pass either window= or x/y/width/height, not both")
+    if not window and any(v is not None for v in area) and not all(v is not None for v in area):
+        raise ValueError("x/y/width/height must be given together")
+    if not instruction.strip():
+        raise ValueError("instruction is empty")
+    # Cheap validation before the 35-55s cold start: a typo in the window
+    # title must fail immediately, not after the model has been loaded.
+    if window and _find_window(window) is None:
+        raise ValueError(f"no visible window matching {window!r}; use window_list()")
+
     if not os.path.exists(DEXTER_PYTHON) or not os.path.exists(DEXTER_DRIVER):
         raise ToolError(f"Dexter-1 driver/venv not found under {DEXTER_SERVER_DIR}")
     global _dexter_last_use
