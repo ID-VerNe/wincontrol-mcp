@@ -30,177 +30,23 @@ from websockets.sync.client import connect
 
 from vla_protocol import messages as thin
 
+from win32_common import (
+    HWND_TOPMOST,
+    SWP_SHOWWINDOW,
+    click_at,
+    cursor_pos,
+    enable_dpi_awareness,
+    find_window,
+    focus_window,
+    is_topmost,
+    process_awareness,
+    set_topmost,
+    type_text,
+    virtual_screen,
+    wheel_at,
+)
+
 user32 = ctypes.windll.user32
-user32.SetWindowPos.argtypes = [
-    wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
-    ctypes.c_int, ctypes.c_int, ctypes.c_uint,
-]
-user32.SetWindowPos.restype = wintypes.BOOL
-user32.SetForegroundWindow.argtypes = [wintypes.HWND]
-user32.SetForegroundWindow.restype = wintypes.BOOL
-user32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
-user32.ShowWindow.restype = wintypes.BOOL
-
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-SWP_SHOWWINDOW = 0x0040
-HWND_TOPMOST = -1
-HWND_NOTOPMOST = -2
-MOUSEEVENTF_LEFTDOWN = 0x0002
-MOUSEEVENTF_LEFTUP = 0x0004
-MOUSEEVENTF_RIGHTDOWN = 0x0008
-MOUSEEVENTF_RIGHTUP = 0x0010
-MOUSEEVENTF_WHEEL = 0x0800
-
-
-class POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-
-class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [
-        ("uMsg", wintypes.DWORD),
-        ("wParamL", wintypes.WORD),
-        ("wParamH", wintypes.WORD),
-    ]
-
-
-class _INPUTUNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
-
-
-class INPUT(ctypes.Structure):
-    _anonymous_ = ("u",)
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
-
-
-KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_UNICODE = 0x0004
-VK_RETURN = 0x0D
-
-
-def send_inputs(inputs: list[INPUT]) -> None:
-    array = (INPUT * len(inputs))(*inputs)
-    n = user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
-    if n != len(inputs):
-        raise OSError(
-            f"SendInput accepted {n}/{len(inputs)} events "
-            f"(lastError={ctypes.windll.kernel32.GetLastError()})"
-        )
-
-
-def key_event(vk: int, flags: int = 0) -> INPUT:
-    return INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=vk, wScan=0, dwFlags=flags, time=0, dwExtraInfo=None)))
-
-
-def type_text(text: str) -> None:
-    for char in text:
-        # UTF-16 code units: chars outside the BMP (emoji, rare CJK) need the
-        # surrogate pair, or wScan (a WORD) truncates them.
-        raw = char.encode("utf-16-le")
-        for i in range(0, len(raw), 2):
-            code = int.from_bytes(raw[i:i + 2], "little")
-            send_inputs(
-                [
-                    INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None))),
-                    INPUT(type=1, u=_INPUTUNION(ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP, time=0, dwExtraInfo=None))),
-                ]
-            )
-        time.sleep(0.02)
-
-
-def press_enter() -> None:
-    send_inputs([key_event(VK_RETURN), key_event(VK_RETURN, KEYEVENTF_KEYUP)])
-
-
-def enable_dpi_awareness() -> None:
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-def primary_screen() -> tuple[int, int]:
-    return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
-
-
-def virtual_screen() -> tuple[int, int, int, int]:
-    """Virtual desktop rect across all monitors (may start at negative x/y)."""
-    return (
-        user32.GetSystemMetrics(76),  # SM_XVIRTUALSCREEN
-        user32.GetSystemMetrics(77),  # SM_YVIRTUALSCREEN
-        user32.GetSystemMetrics(78),  # SM_CXVIRTUALSCREEN
-        user32.GetSystemMetrics(79),  # SM_CYVIRTUALSCREEN
-    )
-
-
-def cursor_pos() -> tuple[int, int]:
-    pt = POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
-    return pt.x, pt.y
-
-
-def find_window(part: str) -> int | None:
-    found: list[int] = []
-
-    def callback(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length == 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        if part.lower() in buf.value.lower():
-            found.append(hwnd)
-        return True
-
-    user32.EnumWindows(WNDENUMPROC(callback), 0)
-    return found[0] if found else None
-
-
-def process_awareness() -> int:
-    """0 unaware, 1 system aware, 2 per-monitor aware."""
-    try:
-        value = ctypes.c_int()
-        ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(value))
-        return value.value
-    except Exception:
-        return 0
-
-
-def focus_window(hwnd: int, maximize: bool = False) -> None:
-    """Activate the window, optionally maximizing it.
-
-    SW_RESTORE returns a maximized window to its pre-maximized rect, which can
-    move WorkBuddy away from the captured screen region. Use SW_MAXIMIZE when
-    the window should stay full-screen.
-    """
-    user32.ShowWindow(wintypes.HWND(hwnd), 3 if maximize else 9)
-    user32.SetForegroundWindow(wintypes.HWND(hwnd))
 
 
 def fit_window(hwnd: int, x: int, y: int, w: int, h: int) -> None:
@@ -223,20 +69,6 @@ def fit_window(hwnd: int, x: int, y: int, w: int, h: int) -> None:
         x, y, round(w / scale), round(h / scale), SWP_SHOWWINDOW,
     )
     focus_window(hwnd)
-
-
-def is_topmost(hwnd: int) -> bool:
-    GWL_EXSTYLE = -20
-    WS_EX_TOPMOST = 0x00000008
-    style = user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE)
-    return bool(style & WS_EX_TOPMOST)
-
-
-def drop_topmost(hwnd: int, was_topmost: bool = False) -> None:
-    user32.SetWindowPos(
-        wintypes.HWND(hwnd), wintypes.HWND(HWND_TOPMOST if was_topmost else HWND_NOTOPMOST),
-        0, 0, 0, 0, 0x0001 | 0x0002,
-    )
 
 
 def grab_jpeg(
@@ -320,20 +152,6 @@ class Receiver(threading.Thread):
                 out.append(self.messages.get_nowait())
             except queue.Empty:
                 return out
-
-
-def click_at(x: int, y: int, right: bool = False) -> None:
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.03)
-    user32.mouse_event(MOUSEEVENTF_RIGHTDOWN if right else MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-    time.sleep(0.06)
-    user32.mouse_event(MOUSEEVENTF_RIGHTUP if right else MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-
-
-def wheel_at(x: int, y: int, scroll: float) -> None:
-    user32.SetCursorPos(int(x), int(y))
-    time.sleep(0.03)
-    user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(round(scroll * 120)), 0)
 
 
 def main() -> int:
@@ -564,7 +382,7 @@ def main() -> int:
         except Exception:
             pass
         if hwnd is not None:
-            drop_topmost(hwnd, was_topmost)
+            set_topmost(hwnd, was_topmost)
 
 
 if __name__ == "__main__":

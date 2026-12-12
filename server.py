@@ -53,12 +53,50 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent
 from PIL import Image, ImageGrab
 
+from win32_common import (
+    HARDWAREINPUT,
+    HWND_NOTOPMOST,
+    HWND_TOPMOST,
+    INPUT,
+    INPUT_KEYBOARD,
+    KEYBDINPUT,
+    KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP,
+    MOUSEEVENTF_WHEEL,
+    MOUSEINPUT,
+    POINT,
+    RECT,
+    SW_MAXIMIZE,
+    SW_RESTORE,
+    SW_SHOW,
+    WNDENUMPROC,
+    _INPUTUNION,
+    cursor_pos as common_cursor_pos,
+    enable_dpi_awareness,
+    enum_windows,
+    find_window,
+    focus_only,
+    gdi32,
+    is_cloaked,
+    kernel32,
+    key_event,
+    process_awareness,
+    send_inputs,
+    type_text as common_type_text,
+    unicode_inputs,
+    user32,
+    virtual_screen,
+)
+
 # --------------------------------------------------------------- Win32 setup
 
-user32 = ctypes.windll.user32
-kernel32 = ctypes.windll.kernel32
 advapi32 = ctypes.windll.advapi32
-gdi32 = ctypes.windll.gdi32
 
 kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 kernel32.OpenProcess.restype = wintypes.HANDLE
@@ -131,95 +169,7 @@ class BITMAPINFOHEADER(ctypes.Structure):
     ]
 
 
-def _enable_dpi_awareness() -> None:
-    """Per-monitor v2 awareness so all coordinates are physical pixels."""
-    try:
-        ctypes.windll.shcore.SetProcessDpiAwareness(2)
-    except Exception:
-        try:
-            user32.SetProcessDPIAware()
-        except Exception:
-            pass
-
-
-_enable_dpi_awareness()
-
-WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
-
-
-class POINT(ctypes.Structure):
-    _fields_ = [("x", ctypes.c_long), ("y", ctypes.c_long)]
-
-
-class RECT(ctypes.Structure):
-    _fields_ = [
-        ("left", ctypes.c_long),
-        ("top", ctypes.c_long),
-        ("right", ctypes.c_long),
-        ("bottom", ctypes.c_long),
-    ]
-
-
-user32.ScreenToClient.argtypes = [wintypes.HWND, ctypes.POINTER(POINT)]
-
-
-class MOUSEINPUT(ctypes.Structure):
-    _fields_ = [
-        ("dx", wintypes.LONG),
-        ("dy", wintypes.LONG),
-        ("mouseData", wintypes.DWORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-
-class KEYBDINPUT(ctypes.Structure):
-    _fields_ = [
-        ("wVk", wintypes.WORD),
-        ("wScan", wintypes.WORD),
-        ("dwFlags", wintypes.DWORD),
-        ("time", wintypes.DWORD),
-        ("dwExtraInfo", ctypes.POINTER(ctypes.c_ulong)),
-    ]
-
-
-class HARDWAREINPUT(ctypes.Structure):
-    _fields_ = [
-        ("uMsg", wintypes.DWORD),
-        ("wParamL", wintypes.WORD),
-        ("wParamH", wintypes.WORD),
-    ]
-
-
-class _INPUTUNION(ctypes.Union):
-    _fields_ = [("mi", MOUSEINPUT), ("ki", KEYBDINPUT), ("hi", HARDWAREINPUT)]
-
-
-class INPUT(ctypes.Structure):
-    _anonymous_ = ("u",)
-    _fields_ = [("type", wintypes.DWORD), ("u", _INPUTUNION)]
-
-
-INPUT_MOUSE = 0
-INPUT_KEYBOARD = 1
-
-MOUSEEVENTF_LEFTDOWN = 0x0002
-MOUSEEVENTF_LEFTUP = 0x0004
-MOUSEEVENTF_RIGHTDOWN = 0x0008
-MOUSEEVENTF_RIGHTUP = 0x0010
-MOUSEEVENTF_MIDDLEDOWN = 0x0020
-MOUSEEVENTF_MIDDLEUP = 0x0040
-MOUSEEVENTF_WHEEL = 0x0800
-
-KEYEVENTF_KEYUP = 0x0002
-KEYEVENTF_UNICODE = 0x0004
-
-SW_RESTORE = 9
-SW_SHOW = 5
-SW_MAXIMIZE = 3
-
-DWMWA_CLOAKED = 14
+enable_dpi_awareness()
 
 _BUTTON_FLAGS = {
     "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
@@ -508,12 +458,7 @@ def _ensure_dexter_server() -> None:
 # ------------------------------------------------------------ input plumbing
 
 def _send(inputs: list[INPUT]) -> None:
-    arr = (INPUT * len(inputs))(*inputs)
-    n = user32.SendInput(len(inputs), arr, ctypes.sizeof(INPUT))
-    if n != len(inputs):
-        raise OSError(
-            f"SendInput accepted {n}/{len(inputs)} events (lastError={kernel32.GetLastError()})"
-        )
+    send_inputs(inputs)
 
 
 def _mouse_event(flag: int, data: int = 0) -> None:
@@ -521,48 +466,11 @@ def _mouse_event(flag: int, data: int = 0) -> None:
 
 
 def _key(vk: int, up: bool = False) -> INPUT:
-    return INPUT(
-        type=INPUT_KEYBOARD,
-        u=_INPUTUNION(
-            ki=KEYBDINPUT(
-                wVk=vk, wScan=0,
-                dwFlags=KEYEVENTF_KEYUP if up else 0,
-                time=0, dwExtraInfo=None,
-            )
-        ),
-    )
-
-
-def _unicode_units(ch: str) -> list[int]:
-    """UTF-16 code units for ch; non-BMP chars (emoji, rare CJK) use two."""
-    raw = ch.encode("utf-16-le")
-    return [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+    return key_event(vk, up)
 
 
 def _unicode_pair(ch: str) -> list[INPUT]:
-    inputs: list[INPUT] = []
-    for code in _unicode_units(ch):
-        inputs.append(
-            INPUT(
-                type=INPUT_KEYBOARD,
-                u=_INPUTUNION(
-                    ki=KEYBDINPUT(wVk=0, wScan=code, dwFlags=KEYEVENTF_UNICODE, time=0, dwExtraInfo=None)
-                ),
-            )
-        )
-        inputs.append(
-            INPUT(
-                type=INPUT_KEYBOARD,
-                u=_INPUTUNION(
-                    ki=KEYBDINPUT(
-                        wVk=0, wScan=code,
-                        dwFlags=KEYEVENTF_UNICODE | KEYEVENTF_KEYUP,
-                        time=0, dwExtraInfo=None,
-                    )
-                ),
-            )
-        )
-    return inputs
+    return unicode_inputs(ch)
 
 
 def _resolve_key(token: str) -> int:
@@ -582,17 +490,11 @@ def _resolve_key(token: str) -> int:
 # ------------------------------------------------------------ screen / windows
 
 def _virtual_rect() -> tuple[int, int, int, int]:
-    x = user32.GetSystemMetrics(76)  # SM_XVIRTUALSCREEN
-    y = user32.GetSystemMetrics(77)  # SM_YVIRTUALSCREEN
-    w = user32.GetSystemMetrics(78)  # SM_CXVIRTUALSCREEN
-    h = user32.GetSystemMetrics(79)  # SM_CYVIRTUALSCREEN
-    return x, y, w, h
+    return virtual_screen()
 
 
 def _get_cursor_pos() -> tuple[int, int]:
-    pt = POINT()
-    user32.GetCursorPos(ctypes.byref(pt))
-    return pt.x, pt.y
+    return common_cursor_pos()
 
 
 def _check_bounds(x: int, y: int) -> None:
@@ -602,55 +504,15 @@ def _check_bounds(x: int, y: int) -> None:
 
 
 def _focus_only(hwnd: int) -> bool:
-    """Bring hwnd to the foreground without changing its window state."""
-    # Alt-release hack: Windows grants foreground permission when it believes
-    # the Alt key was released by the user.
-    user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
-    return bool(user32.SetForegroundWindow(wintypes.HWND(hwnd)))
+    return focus_only(hwnd)
 
 
 def _enum_windows(callback) -> None:
-    """Enumerate visible, titled, non-cloaked top-level windows."""
-    def cb(hwnd, _lparam):
-        if not user32.IsWindowVisible(hwnd):
-            return True
-        length = user32.GetWindowTextLengthW(hwnd)
-        if length == 0:
-            return True
-        buf = ctypes.create_unicode_buffer(length + 1)
-        user32.GetWindowTextW(hwnd, buf, length + 1)
-        title = buf.value
-        if not title.strip():
-            return True
-        cloaked = ctypes.c_int(0)
-        try:
-            ctypes.windll.dwmapi.DwmGetWindowAttribute(
-                wintypes.HWND(hwnd), DWMWA_CLOAKED, ctypes.byref(cloaked), ctypes.sizeof(cloaked)
-            )
-        except Exception:
-            pass
-        if cloaked.value:
-            return True
-        callback(hwnd, title)
-        return True
-
-    user32.EnumWindows(WNDENUMPROC(cb), 0)
+    enum_windows(callback)
 
 
 def _find_window(part: str) -> int | None:
-    found: list[int] = []
-    needle = part.strip().lower()
-    if not needle:
-        # An empty needle matches every title; callers would silently operate
-        # on whichever window happens to be first in Z-order.
-        return None
-
-    def cb(hwnd, title):
-        if needle in title.lower():
-            found.append(hwnd)
-
-    _enum_windows(cb)
-    return found[0] if found else None
+    return find_window(part)
 
 
 def _is_elevated() -> bool:
@@ -675,12 +537,7 @@ def _is_elevated() -> bool:
 
 
 def _dpi_awareness() -> int:
-    try:
-        value = ctypes.c_int()
-        ctypes.windll.shcore.GetProcessDpiAwareness(None, ctypes.byref(value))
-        return value.value
-    except Exception:
-        return 0
+    return process_awareness()
 
 
 def _print_window(hwnd: int) -> "Image.Image | None":
@@ -1176,9 +1033,7 @@ def type_text(text: str) -> str:
     """
     if not text:
         raise ValueError("text is empty")
-    for ch in text:
-        _send(_unicode_pair(ch))
-        time.sleep(0.015)
+    common_type_text(text, 0.015)
     _audit("type_text", {"text": text, "len": len(text)})
     return f"typed {len(text)} characters"
 
