@@ -1,0 +1,7 @@
+# runtime artifacts
+__pycache__/
+*.pyc
+actions.log
+server_stderr.log
+selftest.png
+dexter_runs/
