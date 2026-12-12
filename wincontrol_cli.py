@@ -53,7 +53,7 @@ def _cmd_shot(args) -> None:
             path = os.path.abspath(path)
             with open(path, "wb") as fh:
                 fh.write(base64.b64decode(data))
-            _print({"path": path, "mime": getattr(item, "mimeType", "")})
+            _print({"path": path, "mime": getattr(item, "mime_type", "")})
         else:
             print(getattr(item, "text", item))
 
