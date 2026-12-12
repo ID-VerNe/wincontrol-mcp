@@ -1,0 +1,784 @@
+"""Windows mouse & keyboard control, exposed as an MCP server.
+
+Lets an AI agent see the screen and drive mouse/keyboard directly:
+
+- screenshot          capture the virtual desktop (all monitors) or a region
+- window_image        background window capture (PrintWindow, occlusion-safe)
+- dexter_act          hand a short mouse instruction to the local Dexter-1
+                      0.8B VLA model, which locates and clicks for you
+- click / move        click (left/right/middle, single/double) or move cursor
+- scroll / drag       wheel scrolling and left-button drag
+- type_text           Unicode text input (CJK-safe)
+- press_key           key combos: "ctrl+c", "alt+tab", "win+r", "enter", ...
+- bg_click / bg_menu / bg_scroll
+                      background input posted into a window's message queue
+                      (physical cursor untouched, window not focused)
+- window_list / focus_window / set_window_rect / cursor_pos / system_info
+
+Coordinate space: physical pixels of the virtual desktop (the space
+GetCursorPos reports). The process is per-monitor DPI aware, so DPI scaling
+never skews coordinates. Every mutating action is appended to actions.log
+under the runtime data directory as a JSON line (audit trail).
+
+Elevation boundary: Windows UIPI blocks input injection into higher-integrity
+windows (e.g. elevated Task Manager, UAC dialogs, admin apps). This server can
+control those only when it itself runs elevated (system_info reports this).
+
+Optional Dexter-1 grounding (dexter_act) needs the Dexter VLA server plus a
+driver script; point WINCONTROL_DEXTER_SERVER_DIR / WINCONTROL_DEXTER_DRIVER /
+WINCONTROL_DEXTER_PYTHON at them (see README). All other tools work without it.
+
+Run over stdio:  python -m wincontrol_mcp.server
+OpenCode:        opencode mcp add wincontrol --global -- <python> -m wincontrol_mcp.server
+"""
+
+from __future__ import annotations
+
+import base64
+import functools
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ImageContent, TextContent
+from PIL import ImageGrab
+
+from wincontrol_mcp.audit import audit as _audit
+from wincontrol_mcp.config import SERVER_STDERR_LOG
+from wincontrol_mcp.dexter.service import (
+    DEXTER_CAPTURE_H,
+    DEXTER_CAPTURE_W,
+    DEXTER_DRIVER,
+    DEXTER_PYTHON,
+    DEXTER_RUNS,
+    DEXTER_SERVER_DIR,
+    ensure_server as _ensure_dexter_server,
+    touch as _dexter_touch,
+)
+from wincontrol_mcp.win32 import background
+from wincontrol_mcp.win32.capture import encode_image as _encode_image
+from wincontrol_mcp.win32.capture import print_window as _print_window
+from wincontrol_mcp.win32.dpi import (
+    enable_dpi_awareness,
+    primary_screen,
+    process_awareness,
+    virtual_screen,
+)
+from wincontrol_mcp.win32.input import (
+    cursor_pos as input_cursor_pos,
+    key_event,
+    send_inputs,
+    type_text as input_type_text,
+    wheel_at,
+)
+from wincontrol_mcp.win32.process import is_elevated
+from wincontrol_mcp.win32.structures import (
+    INPUT,
+    MOUSEEVENTF_LEFTDOWN,
+    MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MIDDLEDOWN,
+    MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_RIGHTDOWN,
+    MOUSEEVENTF_RIGHTUP,
+    user32,
+)
+from wincontrol_mcp.win32.window import (
+    enum_windows,
+    find_window,
+    focus_only,
+    foreground_window,
+    is_maximized,
+    is_minimized,
+    set_window_rect as window_set_rect,
+    show_window,
+    window_pid,
+    window_rect,
+)
+
+enable_dpi_awareness()
+
+_BUTTON_FLAGS = {
+    "left": (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+    "right": (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+    "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+}
+
+_VK = {
+    "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
+    "insert": 0x2D, "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+    "printscreen": 0x2C, "capslock": 0x14, "menu": 0x5D, "apps": 0x5D,
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10,
+    "win": 0x5B, "windows": 0x5B, "super": 0x5B, "meta": 0x5B,
+}
+
+
+# ------------------------------------------------------------ input plumbing
+
+def _send(inputs: list[INPUT]) -> None:
+    send_inputs(inputs)
+
+
+def _mouse_event(flag: int, data: int = 0) -> None:
+    user32.mouse_event(flag, 0, 0, data, 0)
+
+
+def _key(vk: int, up: bool = False) -> INPUT:
+    return key_event(vk, up)
+
+
+def _resolve_key(token: str) -> int:
+    t = token.strip().lower()
+    if t in _VK:
+        return _VK[t]
+    if len(t) == 1 and t.isalnum():
+        return ord(t.upper())
+    if t[0] == "f" and t[1:].isdigit():
+        n = int(t[1:])
+        if 1 <= n <= 24:
+            return 0x6F + n  # F1=0x70 ... F24=0x87
+        raise ValueError(f"unknown function key: {token!r} (F1-F24)")
+    raise ValueError(f"unknown key: {token!r}")
+
+
+# ------------------------------------------------------------ screen / windows
+
+def _check_bounds(x: int, y: int) -> None:
+    vx, vy, vw, vh = virtual_screen()
+    if not (vx <= x < vx + vw and vy <= y < vy + vh):
+        raise ValueError(f"({x}, {y}) is outside the virtual desktop [{vx}, {vy}, {vx + vw}, {vy + vh}]")
+
+
+def safe(fn):
+    """Turn any tool-body exception into a ToolError.
+
+    Two reasons (observed with mcp 2.2.0 on Windows):
+    - The SDK logs unexpected exceptions with a full traceback to stderr. When
+      the parent never reads the stderr pipe, that write can fill the pipe
+      buffer and stall the event loop, so the server stops answering entirely.
+      ToolError is logged as a single info line instead.
+    - The SDK hides unexpected exception text from the client ("Error
+      executing tool <name>"); a ToolError keeps its message, so the calling
+      agent sees what actually failed.
+    """
+
+    @functools.wraps(fn)
+    def wrapped(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except ToolError:
+            raise
+        except Exception as exc:
+            raise ToolError(f"{type(exc).__name__}: {exc}") from exc
+
+    return wrapped
+
+
+# ---------------------------------------------------------------- MCP server
+
+server = MCPServer(
+    name="wincontrol",
+    instructions=(
+        "Control this Windows machine's mouse and keyboard. "
+        "RULE: to click anything you located visually, call dexter_act(instruction, "
+        "window=...) - the local Dexter-1 0.8B model finds the target and clicks it. "
+        "Do NOT compute pixel coordinates from screenshot(); that is guessing and misses. "
+        "click() is only for coordinates already returned by a tool (e.g. dexter_act output). "
+        "Typical loop: dexter_act -> screenshot to verify -> type_text/press_key as needed. "
+        "All coordinate arguments share the virtual-desktop physical-pixel space; "
+        "dexter_act works on every monitor, including negative coordinates. "
+        "Elevated (admin) windows reject injected input unless this server itself runs "
+        "elevated; system_info() reports that. "
+        "Every mutating action is logged to actions.log in the runtime data directory."
+    ),
+)
+
+
+@server.tool()
+@safe
+def screenshot(
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    window: str = "",
+    max_side: int = 0,
+    fmt: str = "png",
+    quality: int = 90,
+) -> list[TextContent | ImageContent]:
+    """Capture the screen and return it as an image.
+
+    For looking and for verifying what happened - do NOT estimate click
+    coordinates from the image; hand the target to dexter_act() instead.
+
+    Region selection, in priority order: `window` (title substring -> that
+    window's rectangle), explicit x/y/width/height, or the whole virtual
+    desktop (all monitors). max_side>0 downscales the longest edge so a
+    multi-monitor grab stays small in the agent's context; fmt='jpeg' with
+    quality shrinks the payload further. The text part reports the captured
+    region and the current cursor position; click/move coordinates use the
+    same physical-pixel space.
+    """
+    vx, vy, vw, vh = virtual_screen()
+    area = (x, y, width, height)
+    if not window and any(v is not None for v in area) and not all(v is not None for v in area):
+        raise ValueError("x/y/width/height must be given together")
+    if window:
+        hwnd = find_window(window)
+        if hwnd is None:
+            raise ValueError(f"no visible window matching {window!r}; use window_list()")
+        left, top, right, bottom = window_rect(hwnd)
+        bbox = (max(vx, left), max(vy, top), min(vx + vw, right), min(vy + vh, bottom))
+    elif all(v is not None for v in area):
+        x0 = max(vx, min(int(x), vx + vw))
+        y0 = max(vy, min(int(y), vy + vh))
+        x1 = max(x0, min(int(x) + int(width), vx + vw))
+        y1 = max(y0, min(int(y) + int(height), vy + vh))
+        bbox = (x0, y0, x1, y1)
+    else:
+        bbox = (vx, vy, vx + vw, vy + vh)
+
+    if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+        if window:
+            raise ValueError(f"window {window!r} is off-screen or minimized; restore it first")
+        raise ValueError(f"empty capture region {bbox}")
+
+    img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    src_w, src_h = img.size
+    payload, mime = _encode_image(img, max_side, fmt, quality)
+    out_w, out_h = img.size
+    size_note = f"{src_w}x{src_h}"
+    if (out_w, out_h) != (src_w, src_h):
+        size_note += f" (downscaled to {out_w}x{out_h})"
+    cx, cy = input_cursor_pos()
+    info = (
+        f"captured {size_note} px, region=[{bbox[0]}, {bbox[1]}, {bbox[2]}, {bbox[3]}], "
+        f"cursor=({cx}, {cy}); click/move coordinates use this same physical-pixel space"
+    )
+    return [
+        TextContent(type="text", text=info),
+        ImageContent(type="image", data=base64.b64encode(payload).decode("ascii"), mime_type=mime),
+    ]
+
+
+@server.tool()
+@safe
+def window_image(
+    title: str,
+    max_side: int = 0,
+    fmt: str = "png",
+    quality: int = 90,
+) -> list[TextContent | ImageContent]:
+    """Capture a window's pixels WITHOUT focusing it (background capture).
+
+    Renders the window off-screen with PrintWindow(PW_RENDERFULLCONTENT), so
+    the window may be behind other windows - nothing is brought to the
+    foreground and the user keeps working. Minimized windows have no rendered
+    content and are refused; some hardware-accelerated windows paint blank
+    off-screen, in which case we fall back to grabbing the window's rect from
+    the screen (that requires the window to be visible). max_side / fmt /
+    quality behave like screenshot().
+    """
+    hwnd = find_window(title)
+    if hwnd is None:
+        raise ValueError(f"no visible window matching {title!r}; use window_list()")
+    img = _print_window(hwnd)
+    source = "printwindow (background, occluded-safe)"
+    if img is None:
+        if is_minimized(hwnd):
+            raise ValueError(f"window {title!r} is minimized; restore it first (focus_window)")
+        left, top, right, bottom = window_rect(hwnd)
+        vx, vy, vw, vh = virtual_screen()
+        bbox = (max(vx, left), max(vy, top), min(vx + vw, right), min(vy + vh, bottom))
+        if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+            raise ValueError(f"window {title!r} is off-screen and PrintWindow rendered nothing")
+        img = ImageGrab.grab(bbox=bbox, all_screens=True)
+        source = "screen-grab fallback (window must be visible)"
+    src_w, src_h = img.size
+    payload, mime = _encode_image(img, max_side, fmt, quality)
+    out_w, out_h = img.size
+    size_note = f"{src_w}x{src_h}"
+    if (out_w, out_h) != (src_w, src_h):
+        size_note += f" (downscaled to {out_w}x{out_h})"
+    info = f"window {title!r}: {size_note} px via {source}; window not focused"
+    return [
+        TextContent(type="text", text=info),
+        ImageContent(type="image", data=base64.b64encode(payload).decode("ascii"), mime_type=mime),
+    ]
+
+
+@server.tool()
+@safe
+def bg_click(
+    title: str, x: int, y: int, button: str = "left", double: bool = False, menu: bool = False
+) -> str:
+    """Post a synthetic mouse click straight into a window's message queue.
+
+    Background input: the physical cursor does NOT move and the window is NOT
+    focused, so the user keeps using the machine. Works for conventional Win32
+    windows (editors, dialogs, many tools); GPU-composited, Chromium/Electron
+    and game-style apps commonly ignore posted mouse messages - verify with
+    window_image() after clicking. x, y are physical desktop coordinates.
+
+    menu=False (default): client-area click - coordinates are converted to the
+    window's client space and WM_LBUTTONDOWN/UP are posted.
+    menu=True: the target lives in the NON-client area (native menu bar items,
+    title-bar controls). Native menus hit-test in screen coordinates via
+    WM_NCLBUTTONDOWN/UP with HTMENU, so client messages never reach them.
+    """
+    hwnd = find_window(title)
+    if hwnd is None:
+        raise ValueError(f"no visible window matching {title!r}; use window_list()")
+    posted = background.click(hwnd, x, y, button=button, double=double, menu=menu)
+    _audit("bg_click", {"title": title, "screen": [x, y], "client": posted["client"],
+                        "button": button, "double": double, "menu": menu})
+    return (
+        f"posted {button}{' double' if double else ''} click ({posted['target']}) to {title!r} "
+        f"at ({x}, {y}); physical cursor untouched, window not focused"
+    )
+
+
+@server.tool()
+@safe
+def bg_menu(title: str, path: str) -> str:
+    """Execute a native menu item in the background by its menu path.
+
+    Native menu bars live in the non-client area; posted mouse messages do not
+    reach them reliably (tested: no popup appears). Instead this walks the
+    window's menu (GetMenu / GetSubMenu / GetMenuItemID) and posts WM_COMMAND
+    with the leaf item's ID - no mouse, no popup, no foreground, and the
+    command executes exactly like a real menu click.
+
+    path: comma-separated menu captions as displayed, e.g. "编辑,全选".
+    Captions may carry accelerator suffixes ("文件(F)"); a part matches when
+    it is a prefix of, or contained in, the caption (case-insensitive).
+    """
+    hwnd = find_window(title)
+    if hwnd is None:
+        raise ValueError(f"no visible window matching {title!r}; use window_list()")
+    matched = background.menu_command(hwnd, path)
+    _audit("bg_menu", {"title": title, "path": path, "matched": matched["matched"],
+                       "item_id": matched["item_id"]})
+    return (
+        f"posted WM_COMMAND id={matched['item_id']} for menu path "
+        f"{' -> '.join(matched['matched'])} on {title!r}; no popup, no mouse, window not focused"
+    )
+
+
+@server.tool()
+@safe
+def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = None) -> str:
+    """Post wheel events into a window's message queue (background scrolling).
+
+    Same reach as bg_click: conventional Win32 windows yes, GPU-composited /
+    Chromium apps often no. amount in wheel ticks (positive up, negative down).
+    x, y are physical desktop coordinates; default to the window's center.
+    """
+    hwnd = find_window(title)
+    if hwnd is None:
+        raise ValueError(f"no visible window matching {title!r}; use window_list()")
+    posted = background.scroll(hwnd, amount, x, y)
+    sx, sy = posted["screen"]
+    cx, cy = posted["client"]
+    _audit("bg_scroll", {"title": title, "screen": [sx, sy], "amount": amount})
+    return f"posted {amount} wheel ticks to {title!r} at client ({cx}, {cy}); cursor untouched"
+
+
+@server.tool()
+@safe
+def click(x: int, y: int, button: str = "left", double: bool = False) -> str:
+    """Click at an exact pixel you already know (escape hatch, use sparingly).
+
+    NEVER estimate x/y by eyeballing a screenshot - that is what
+    dexter_act() is for. Legitimate uses: re-clicking a point returned by an
+    earlier tool result (dexter_act capture, an app's own coordinates), or a
+    target whose pixel position is known exactly from the app/API.
+
+    button: 'left' (default), 'right' or 'middle'. double=True performs a
+    double-click. Works on normal windows; elevated windows reject it unless
+    this server runs elevated.
+    """
+    if button not in _BUTTON_FLAGS:
+        raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    _check_bounds(x, y)
+    down, up = _BUTTON_FLAGS[button]
+    user32.SetCursorPos(int(x), int(y))
+    time.sleep(0.03)
+    for i in range(2 if double else 1):
+        _mouse_event(down)
+        time.sleep(0.06)
+        _mouse_event(up)
+        if i == 0 and double:
+            time.sleep(0.09)
+    _audit("click", {"x": x, "y": y, "button": button, "double": double})
+    return f"clicked ({x}, {y}) {button}{'+double' if double else ''}"
+
+
+@server.tool()
+@safe
+def move(x: int, y: int) -> str:
+    """Move the cursor to (x, y) without clicking."""
+    _check_bounds(x, y)
+    user32.SetCursorPos(int(x), int(y))
+    return f"moved to ({x}, {y})"
+
+
+@server.tool()
+@safe
+def scroll(x: int, y: int, amount: int) -> str:
+    """Scroll the mouse wheel at (x, y); cursor moves there first.
+
+    amount is in wheel ticks: positive scrolls up, negative scrolls down
+    (e.g. -3 scrolls three ticks down).
+    """
+    _check_bounds(x, y)
+    wheel_at(x, y, amount)
+    _audit("scroll", {"x": x, "y": y, "amount": amount})
+    return f"scrolled {amount} ticks at ({x}, {y})"
+
+
+@server.tool()
+@safe
+def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12) -> str:
+    """Press and hold the left button at (x1, y1), drag to (x2, y2), release."""
+    _check_bounds(x1, y1)
+    _check_bounds(x2, y2)
+    steps = max(2, min(int(steps), 100))
+    user32.SetCursorPos(int(x1), int(y1))
+    time.sleep(0.05)
+    _mouse_event(MOUSEEVENTF_LEFTDOWN)
+    time.sleep(0.08)
+    for i in range(1, steps + 1):
+        t = i / steps
+        user32.SetCursorPos(int(x1 + (x2 - x1) * t), int(y1 + (y2 - y1) * t))
+        time.sleep(0.025)
+    time.sleep(0.05)
+    _mouse_event(MOUSEEVENTF_LEFTUP)
+    _audit("drag", {"from": [x1, y1], "to": [x2, y2]})
+    return f"dragged ({x1}, {y1}) -> ({x2}, {y2})"
+
+
+@server.tool()
+@safe
+def type_text(text: str) -> str:
+    """Type text into the currently focused control using Unicode key events.
+
+    Works with Chinese and other scripts. Place focus first (click, or
+    focus_window) - this does not change focus itself.
+    """
+    if not text:
+        raise ValueError("text is empty")
+    input_type_text(text, 0.015)
+    _audit("type_text", {"text": text, "len": len(text)})
+    return f"typed {len(text)} characters"
+
+
+@server.tool()
+@safe
+def press_key(keys: str) -> str:
+    """Press a key or key combination.
+
+    Examples: 'enter', 'esc', 'tab', 'space', 'delete', 'f5', 'up',
+    'ctrl+c', 'alt+tab', 'win+r', 'ctrl+shift+esc'. Modifiers (ctrl, alt,
+    shift, win) are held while the final key is pressed, then released.
+    """
+    parts = [p for p in keys.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"empty key combo: {keys!r}")
+    mods = [_resolve_key(p) for p in parts[:-1]]
+    main = _resolve_key(parts[-1])
+    inputs = [_key(vk) for vk in mods]
+    inputs.append(_key(main))
+    inputs.append(_key(main, up=True))
+    inputs.extend(_key(vk, up=True) for vk in reversed(mods))
+    _send(inputs)
+    _audit("press_key", {"keys": keys})
+    return f"pressed {keys}"
+
+
+@server.tool()
+@safe
+def window_list() -> str:
+    """List visible windows: title, pid, rectangle [left, top, right, bottom],
+    and which one is currently in the foreground."""
+    fg = foreground_window()
+    rows = []
+
+    def cb(hwnd, title):
+        left, top, right, bottom = window_rect(hwnd)
+        rows.append(
+            {
+                "title": title,
+                "pid": window_pid(hwnd),
+                "rect": [left, top, right, bottom],
+                "foreground": hwnd == fg,
+            }
+        )
+
+    enum_windows(cb)
+    return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+@server.tool()
+@safe
+def focus_window(title: str, restore: bool = False, maximize: bool = False) -> str:
+    """Bring the window whose title contains `title` (case-insensitive) to the
+    foreground. restore/maximize adjust the window state before focusing."""
+    hwnd = find_window(title)
+    if hwnd is None:
+        raise ValueError(f"no visible window matching {title!r}; use window_list() to see what is open")
+    show_window(hwnd, restore=restore, maximize=maximize)
+    ok = focus_only(hwnd)
+    _audit("focus_window", {"title": title, "hwnd": hwnd, "ok": bool(ok)})
+    return f"focused window {title!r} (hwnd={hwnd}, SetForegroundWindow={'ok' if ok else 'blocked'})"
+
+
+@server.tool()
+@safe
+def set_window_rect(title: str, x: int, y: int, width: int, height: int) -> str:
+    """Move/resize the window whose title contains `title` to (x, y, width, height).
+
+    Coordinates are physical pixels of the virtual desktop (per-monitor DPI
+    aware), so a window can be placed on any monitor. Z-order is left
+    unchanged. Useful to park a target window on the primary monitor before
+    dexter_act() captures it.
+    """
+    hwnd = find_window(title)
+    if hwnd is None:
+        raise ValueError(f"no visible window matching {title!r}; use window_list() to see what is open")
+    # A maximized window ignores SetWindowPos sizes, and the restore animation
+    # overrides an immediate SetWindowPos: un-maximize and let it settle first.
+    if is_maximized(hwnd):
+        show_window(hwnd, restore=True)
+        time.sleep(0.35)
+    ok = window_set_rect(hwnd, x, y, width, height)
+    time.sleep(0.2)
+    left, top, right, bottom = window_rect(hwnd)
+    _audit(
+        "set_window_rect",
+        {"title": title, "hwnd": hwnd, "rect": [x, y, width, height],
+         "actual": [left, top, right - left, bottom - top], "ok": bool(ok)},
+    )
+    return (
+        f"set window {title!r} to ({left}, {top}, {right - left}, {bottom - top}) "
+        f"(SetWindowPos={'ok' if ok else 'failed'})"
+    )
+
+
+@server.tool()
+@safe
+def cursor_pos() -> str:
+    """Current cursor position in physical pixels."""
+    cx, cy = input_cursor_pos()
+    return f"cursor at ({cx}, {cy})"
+
+
+@server.tool()
+@safe
+def system_info() -> str:
+    """Screen layout, DPI awareness, elevation state and cursor position.
+
+    elevation=false means this server process is NOT elevated, so it cannot
+    inject input into admin/high-integrity windows (UIPI).
+    """
+    vx, vy, vw, vh = virtual_screen()
+    cx, cy = input_cursor_pos()
+    return json.dumps(
+        {
+            "virtual_desktop": {"x": vx, "y": vy, "width": vw, "height": vh},
+            "primary_monitor": {"width": primary_screen()[0], "height": primary_screen()[1]},
+            "cursor": [cx, cy],
+            "dpi_awareness": process_awareness(),
+            "elevated": is_elevated(),
+        },
+        indent=2,
+    )
+
+
+@server.tool()
+@safe
+def dexter_act(
+    instruction: str,
+    window: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    cursor_x: int | None = None,
+    cursor_y: int | None = None,
+    type_after: str = "",
+    press_enter: bool = False,
+    max_seconds: float = 30.0,
+) -> str:
+    """Let the local Dexter-1 0.8B VLA model locate and click for you.
+
+    This is the DEFAULT way to click something you identified visually. Do
+    NOT compute pixel coordinates from a screenshot yourself - pass a short
+    mouse instruction ("Click the File menu.", "Click the Submit button.")
+    and this tool finds the target with the local 0.8B model and executes
+    the gesture (left/right click, scroll, move). Keyboard input stays with
+    press_key/type_text.
+
+    Capture region: `window` (title substring) focuses that window and
+    captures a 1280x800 box anchored at its top-left; explicit x/y/width/
+    height captures a 1280x800 box centered on that area; otherwise the
+    primary screen's top-left. The box may sit on any monitor (negative
+    coordinates too) and is always slid back inside the virtual desktop.
+    The served 1280x800 size passes the Dexter server's fit_view untouched,
+    so the reported capture is exactly what the model saw. If the window is
+    bigger than the box and the target lies outside it, pass x/y/width/
+    height around the target instead.
+    type_after / press_enter type text after the click.
+    """
+    area = (x, y, width, height)
+    max_seconds = max(5.0, min(float(max_seconds), 120.0))
+    if window and any(v is not None for v in area):
+        raise ValueError("pass either window= or x/y/width/height, not both")
+    if not window and any(v is not None for v in area) and not all(v is not None for v in area):
+        raise ValueError("x/y/width/height must be given together")
+    if not instruction.strip():
+        raise ValueError("instruction is empty")
+    # Cheap validation before the 35-55s cold start: a typo in the window
+    # title must fail immediately, not after the model has been loaded.
+    if window and find_window(window) is None:
+        raise ValueError(f"no visible window matching {window!r}; use window_list()")
+
+    if not os.path.exists(DEXTER_PYTHON) or not os.path.exists(DEXTER_DRIVER):
+        raise ToolError(f"Dexter-1 driver/venv not found under {DEXTER_SERVER_DIR}")
+    _ensure_dexter_server()
+    vx, vy, vw, vh = virtual_screen()
+    w, h = min(DEXTER_CAPTURE_W, vw), min(DEXTER_CAPTURE_H, vh)
+    if w <= 0 or h <= 0:
+        raise ValueError("the virtual desktop is smaller than the capture grid")
+
+    def _place(ax: int, ay: int) -> tuple[int, int]:
+        """Slide the w x h capture box so it contains (ax, ay), on desktop."""
+        return min(max(ax, vx), vx + vw - w), min(max(ay, vy), vy + vh - h)
+
+    if window:
+        hwnd = find_window(window)
+        if hwnd is None:
+            raise ValueError(f"no visible window matching {window!r}; use window_list()")
+        if is_minimized(hwnd):
+            # A minimized window has no rendered content; restore before the
+            # capture or the model sees the desktop behind it.
+            show_window(hwnd, restore=True)
+            time.sleep(0.35)
+        left, top, _right, _bottom = window_rect(hwnd)
+        if not focus_only(hwnd):
+            time.sleep(0.1)
+            if not focus_only(hwnd):
+                raise ToolError(
+                    f"could not bring {window!r} to the foreground (SetForegroundWindow "
+                    "refused); click the window once or focus it manually, then retry"
+                )
+        time.sleep(0.25)
+        # Anchor at the window's top-left (menus/tabs/toolbars live there) and
+        # slide the box back onto the desktop. Works on any monitor: the
+        # served-size capture passes fit_view unchanged wherever it sits.
+        cx, cy = _place(left, top)
+    elif all(v is not None for v in (x, y, width, height)):
+        # Center the served-size box on the requested area, then clip.
+        cx, cy = _place(int(x) + (int(width) - w) // 2, int(y) + (int(height) - h) // 2)
+    else:
+        cx, cy = _place(0, 0)
+
+    if not os.path.exists(DEXTER_DRIVER):
+        raise ToolError(
+            f"dexter driver not found at {DEXTER_DRIVER} - dexter_act needs the Dexter-1 "
+            "driver script; set WINCONTROL_DEXTER_DRIVER (see README)"
+        )
+    if not os.path.exists(DEXTER_PYTHON):
+        raise ToolError(
+            f"dexter venv python not found at {DEXTER_PYTHON} - set WINCONTROL_DEXTER_PYTHON "
+            "to the interpreter of your dexter/server venv (see README)"
+        )
+
+    os.makedirs(DEXTER_RUNS, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    prefix = os.path.join(DEXTER_RUNS, f"run_{stamp}")
+    argv = [
+        DEXTER_PYTHON, DEXTER_DRIVER,
+        "--instruction", instruction,
+        "--wanted", f"{w}x{h}",
+        "--capture-x", str(cx), "--capture-y", str(cy),
+        "--max-seconds", str(max_seconds),
+        "--out", prefix,
+    ]
+    if cursor_x is not None and cursor_y is not None:
+        argv += ["--cursor-x", str(cursor_x), "--cursor-y", str(cursor_y)]
+    if type_after:
+        argv += ["--type-after", type_after]
+    if press_enter:
+        argv.append("--press-enter")
+    try:
+        # The driver's warmup waits up to 180s on the websocket; leave room for
+        # that plus the gesture loop, or the parent kills a healthy run.
+        subprocess_timeout = max(max_seconds + 240, 300)
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=DEXTER_SERVER_DIR,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=subprocess_timeout,
+            )
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"Dexter-1 did not finish within {subprocess_timeout}s")
+        result = None
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("RESULT_JSON "):
+                result = json.loads(line[len("RESULT_JSON "):])
+        if result is None:
+            tail = (proc.stderr or proc.stdout or "")[-400:]
+            raise ToolError(f"dexter_driver exited {proc.returncode} without RESULT_JSON: {tail}")
+        _audit(
+            "dexter_act",
+            {
+                "instruction": instruction,
+                "window": window,
+                "capture": [cx, cy, w, h],
+                "executed": result.get("executed"),
+                "finished": result.get("finished"),
+            },
+        )
+        return json.dumps(result, ensure_ascii=False)
+    finally:
+        # The idle countdown starts when the last call FINISHES, so a long
+        # gesture never counts against the 10 minutes.
+        _dexter_touch()
+
+
+def main() -> int:
+    try:
+        sys.stdout.reconfigure(encoding="utf-8")
+        sys.stderr.reconfigure(encoding="utf-8")
+    except Exception:
+        pass
+    # Point fd 2 at a log file before serving: SDK logs (and any stray stderr
+    # write) then land in server_stderr.log instead of the parent's stderr
+    # pipe, so a full pipe buffer can never stall the event loop.
+    err_log = None
+    try:
+        err_log = open(SERVER_STDERR_LOG, "a", encoding="utf-8")
+        os.dup2(err_log.fileno(), 2)
+    except OSError:
+        pass
+    try:
+        server.run(transport="stdio")
+    finally:
+        if err_log is not None:
+            err_log.close()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

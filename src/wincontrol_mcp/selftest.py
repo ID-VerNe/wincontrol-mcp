@@ -1,10 +1,10 @@
 """Smoke-test the wincontrol MCP server over stdio.
 
-Spawns server.py, does the MCP handshake, lists tools, and calls the read-only
-tools (system_info, cursor_pos, screenshot -> saved to selftest.png). No mouse
-or keyboard events are injected, so it is safe to run anytime.
+Spawns the server, does the MCP handshake, lists tools, and calls the read-only
+tools (system_info, cursor_pos, screenshot -> saved to the data directory).
+No mouse or keyboard events are injected, so it is safe to run anytime.
 
-    python selftest.py
+    python -m wincontrol_mcp.selftest
 """
 
 from __future__ import annotations
@@ -17,8 +17,9 @@ import sys
 import threading
 from collections import deque
 
-HERE = os.path.dirname(os.path.abspath(__file__))
-SERVER = os.path.join(HERE, "server.py")
+from wincontrol_mcp.config import PACKAGE_DIR, SELFTEST_IMAGE
+
+SERVER = os.path.join(PACKAGE_DIR, "server.py")
 
 
 def main() -> int:
@@ -89,10 +90,9 @@ def main() -> int:
                 if block.get("type") == "text":
                     print(f"{name}: {block['text']}")
                 elif block.get("type") == "image":
-                    out = os.path.join(HERE, "selftest.png")
-                    with open(out, "wb") as f:
+                    with open(SELFTEST_IMAGE, "wb") as f:
                         f.write(base64.b64decode(block["data"]))
-                    print(f"{name}: image saved -> {out} ({len(block['data']) // 1024} KB b64)")
+                    print(f"{name}: image saved -> {SELFTEST_IMAGE} ({len(block['data']) // 1024} KB b64)")
 
         # Intentional failure: out-of-bounds click is rejected at validation
         # (no mouse event is sent). The server must return an error result and

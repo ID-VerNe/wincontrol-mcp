@@ -1,6 +1,14 @@
-# runtime artifacts
+# runtime artifacts (all live under var/ now)
+var/
 __pycache__/
 *.pyc
+*.pyo
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+
+# legacy artifact locations (kept ignored so old runs don't dirty the tree)
 actions.log
 server_stderr.log
 dexter_server.log

@@ -1,41 +1,35 @@
 """Dexter-1 server lifecycle: on-demand start, adoption and idle shutdown.
 
-Kept out of server.py so the MCP tool definitions stay readable. The module owns
-the DEXTER_* configuration, the pid file and the watchdog thread; server.py
-calls ensure_server() before a dexter_act run and touch() when it finishes.
+The module owns the DEXTER_* configuration, the pid file and the watchdog
+thread; the server calls ensure_server() before a dexter_act run and touch()
+when it finishes.
 """
 
 from __future__ import annotations
 
-import ctypes
 import os
 import socket
 import subprocess
 import threading
 import time
-from ctypes import wintypes
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from win32_common import kernel32
+from wincontrol_mcp.config import DATA_DIR, PACKAGE_DIR, REPO_ROOT
+from wincontrol_mcp.win32.process import process_image_path
 
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_PARENT = os.path.dirname(_HERE)
-
-# Dexter-1 closed-loop driver (bundled: dexter_driver.py next to this file).
-# Optional: set WINCONTROL_DEXTER_SERVER_DIR / WINCONTROL_DEXTER_DRIVER /
-# WINCONTROL_DEXTER_PYTHON to override. DEXTER_SERVER_DIR defaults to a
-# `dexter` clone sitting next to this directory (../dexter/server).
+# Dexter-1 closed-loop driver (bundled). Optional overrides:
+# WINCONTROL_DEXTER_SERVER_DIR / WINCONTROL_DEXTER_DRIVER / WINCONTROL_DEXTER_PYTHON.
 DEXTER_SERVER_DIR = os.environ.get(
-    "WINCONTROL_DEXTER_SERVER_DIR", os.path.join(_PARENT, "dexter", "server")
+    "WINCONTROL_DEXTER_SERVER_DIR", os.path.join(os.path.dirname(REPO_ROOT), "dexter", "server")
 )
 DEXTER_DRIVER = os.environ.get(
-    "WINCONTROL_DEXTER_DRIVER", os.path.join(_HERE, "dexter_driver.py")
+    "WINCONTROL_DEXTER_DRIVER", os.path.join(PACKAGE_DIR, "dexter", "driver.py")
 )
 DEXTER_PYTHON = os.environ.get(
     "WINCONTROL_DEXTER_PYTHON", os.path.join(DEXTER_SERVER_DIR, ".venv", "Scripts", "python.exe")
 )
-DEXTER_RUNS = os.path.join(_HERE, "dexter_runs")
+
 # The served input grid Dexter-1 was compiled for. A capture of exactly this
 # size passes the server's fit_view untouched, at ANY desktop position (the
 # fit only depends on the size, not the offset) - so the capture box can sit
@@ -47,11 +41,12 @@ DEXTER_DEVICE = os.environ.get("WINCONTROL_DEXTER_DEVICE", "cuda:0")
 DEXTER_AUTOSTART = os.environ.get("WINCONTROL_DEXTER_AUTOSTART", "1").lower() not in (
     "0", "false", "no", "off"
 )
-DEXTER_SERVER_LOG = os.path.join(_HERE, "dexter_server.log")
+DEXTER_RUNS = os.path.join(DATA_DIR, "dexter_runs")
+DEXTER_SERVER_LOG = os.path.join(DATA_DIR, "dexter_server.log")
 # A server we started is stopped after this many idle seconds so its ~2.7GB
 # of VRAM is released; the next dexter_act call loads it again. 0 disables.
 DEXTER_IDLE_STOP = float(os.environ.get("WINCONTROL_DEXTER_IDLE_STOP", "600"))
-DEXTER_PID_FILE = os.path.join(_HERE, "dexter_server.pid")
+DEXTER_PID_FILE = os.path.join(DATA_DIR, "dexter_server.pid")
 
 _dexter_start_lock = threading.Lock()
 _dexter_pid: int | None = None
@@ -64,21 +59,6 @@ def touch() -> None:
     """Mark the server as used now (resets the idle countdown)."""
     global _dexter_last_use
     _dexter_last_use = time.time()
-
-
-def _pid_image_path(pid: int) -> str:
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return ""
-    try:
-        size = wintypes.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return ""
-        return buf.value
-    finally:
-        kernel32.CloseHandle(handle)
 
 
 def _read_pid_file() -> int | None:
@@ -107,14 +87,14 @@ def _adopt_owned_server() -> None:
     if _dexter_pid is not None:
         # Re-check the image path every time: a stale pid can be reused by an
         # unrelated process, and the watchdog would then kill that process.
-        path = _pid_image_path(_dexter_pid)
+        path = process_image_path(_dexter_pid)
         if path and owned_root in os.path.normcase(os.path.abspath(path)):
             return
         _dexter_pid = None
     pid = _read_pid_file()
     if pid is None:
         return
-    path = _pid_image_path(pid)
+    path = process_image_path(pid)
     if path and owned_root in os.path.normcase(os.path.abspath(path)):
         _dexter_pid = pid
     else:

@@ -1,7 +1,4 @@
-"""Screenshot encoding and background window rendering.
-
-Pillow lives here; server.py only calls print_window() / encode_image().
-"""
+"""Window rendering (PrintWindow) and image encoding."""
 
 from __future__ import annotations
 
@@ -11,9 +8,30 @@ from ctypes import wintypes
 
 from PIL import Image
 
-from win32_common import RECT, gdi32, user32
+from wincontrol_mcp.win32.structures import gdi32, user32
+from wincontrol_mcp.win32.window import is_minimized, window_rect
 
 PW_RENDERFULLCONTENT = 2
+
+user32.GetDC.argtypes = [wintypes.HWND]
+user32.GetDC.restype = wintypes.HDC
+user32.ReleaseDC.argtypes = [wintypes.HWND, wintypes.HDC]
+user32.ReleaseDC.restype = ctypes.c_int
+user32.PrintWindow.argtypes = [wintypes.HWND, wintypes.HDC, ctypes.c_uint]
+user32.PrintWindow.restype = wintypes.BOOL
+gdi32.CreateCompatibleDC.argtypes = [wintypes.HDC]
+gdi32.CreateCompatibleDC.restype = wintypes.HDC
+gdi32.CreateCompatibleBitmap.argtypes = [wintypes.HDC, ctypes.c_int, ctypes.c_int]
+gdi32.CreateCompatibleBitmap.restype = wintypes.HBITMAP
+gdi32.SelectObject.argtypes = [wintypes.HDC, wintypes.HGDIOBJ]
+gdi32.SelectObject.restype = wintypes.HGDIOBJ
+gdi32.CreateDIBSection.argtypes = [
+    wintypes.HDC, ctypes.c_void_p, wintypes.UINT,
+    ctypes.POINTER(ctypes.c_void_p), wintypes.HANDLE, wintypes.DWORD,
+]
+gdi32.CreateDIBSection.restype = wintypes.HBITMAP
+gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
+gdi32.DeleteDC.argtypes = [wintypes.HDC]
 
 
 class BITMAPINFOHEADER(ctypes.Structure):
@@ -38,11 +56,10 @@ def print_window(hwnd: int) -> Image.Image | None:
     Returns None for minimized windows or when PrintWindow renders nothing
     (some hardware-accelerated windows paint blank off-screen).
     """
-    if user32.IsIconic(wintypes.HWND(hwnd)):
+    if is_minimized(hwnd):
         return None
-    r = RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(r))
-    w, h = r.right - r.left, r.bottom - r.top
+    left, top, right, bottom = window_rect(hwnd)
+    w, h = right - left, bottom - top
     if w <= 0 or h <= 0:
         return None
     screen_dc = user32.GetDC(None)
