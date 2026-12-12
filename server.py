@@ -617,7 +617,11 @@ def _enum_windows(callback) -> None:
 
 def _find_window(part: str) -> int | None:
     found: list[int] = []
-    needle = part.lower()
+    needle = part.strip().lower()
+    if not needle:
+        # An empty needle matches every title; callers would silently operate
+        # on whichever window happens to be first in Z-order.
+        return None
 
     def cb(hwnd, title):
         if needle in title.lower():
@@ -804,6 +808,9 @@ def screenshot(
     same physical-pixel space.
     """
     vx, vy, vw, vh = _virtual_rect()
+    area = (x, y, width, height)
+    if not window and any(v is not None for v in area) and not all(v is not None for v in area):
+        raise ValueError("x/y/width/height must be given together")
     if window:
         hwnd = _find_window(window)
         if hwnd is None:
@@ -811,7 +818,7 @@ def screenshot(
         r = RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(r))
         bbox = (max(vx, r.left), max(vy, r.top), min(vx + vw, r.right), min(vy + vh, r.bottom))
-    elif all(v is not None for v in (x, y, width, height)):
+    elif all(v is not None for v in area):
         x0 = max(vx, min(int(x), vx + vw))
         y0 = max(vy, min(int(y), vy + vh))
         x1 = max(x0, min(int(x) + int(width), vx + vw))
@@ -820,11 +827,21 @@ def screenshot(
     else:
         bbox = (vx, vy, vx + vw, vy + vh)
 
+    if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
+        if window:
+            raise ValueError(f"window {window!r} is off-screen or minimized; restore it first")
+        raise ValueError(f"empty capture region {bbox}")
+
     img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    src_w, src_h = img.size
     payload, mime = _encode_image(img, max_side, fmt, quality)
+    out_w, out_h = img.size
+    size_note = f"{src_w}x{src_h}"
+    if (out_w, out_h) != (src_w, src_h):
+        size_note += f" (downscaled to {out_w}x{out_h})"
     cx, cy = _get_cursor_pos()
     info = (
-        f"captured {img.size[0]}x{img.size[1]} px, region=[{bbox[0]}, {bbox[1]}, {bbox[2]}, {bbox[3]}], "
+        f"captured {size_note} px, region=[{bbox[0]}, {bbox[1]}, {bbox[2]}, {bbox[3]}], "
         f"cursor=({cx}, {cy}); click/move coordinates use this same physical-pixel space"
     )
     return [
@@ -867,8 +884,13 @@ def window_image(
             raise ValueError(f"window {title!r} is off-screen and PrintWindow rendered nothing")
         img = ImageGrab.grab(bbox=bbox, all_screens=True)
         source = "screen-grab fallback (window must be visible)"
+    src_w, src_h = img.size
     payload, mime = _encode_image(img, max_side, fmt, quality)
-    info = f"window {title!r}: {img.size[0]}x{img.size[1]} px via {source}; window not focused"
+    out_w, out_h = img.size
+    size_note = f"{src_w}x{src_h}"
+    if (out_w, out_h) != (src_w, src_h):
+        size_note += f" (downscaled to {out_w}x{out_h})"
+    info = f"window {title!r}: {size_note} px via {source}; window not focused"
     return [
         TextContent(type="text", text=info),
         ImageContent(type="image", data=base64.b64encode(payload).decode("ascii"), mime_type=mime),
@@ -1187,7 +1209,7 @@ def focus_window(title: str, restore: bool = False, maximize: bool = False) -> s
     foreground. restore/maximize adjust the window state before focusing."""
     hwnd = _find_window(title)
     if hwnd is None:
-        return f"no visible window matching {title!r}; use window_list() to see what is open"
+        raise ValueError(f"no visible window matching {title!r}; use window_list() to see what is open")
     # Alt-release hack: Windows grants foreground permission when it believes
     # the Alt key was released by the user.
     user32.keybd_event(0x12, 0, KEYEVENTF_KEYUP, 0)
@@ -1209,7 +1231,7 @@ def set_window_rect(title: str, x: int, y: int, width: int, height: int) -> str:
     """
     hwnd = _find_window(title)
     if hwnd is None:
-        return f"no visible window matching {title!r}; use window_list() to see what is open"
+        raise ValueError(f"no visible window matching {title!r}; use window_list() to see what is open")
     # A maximized window ignores SetWindowPos sizes, and the restore animation
     # overrides an immediate SetWindowPos: un-maximize and let it settle first.
     if user32.IsZoomed(wintypes.HWND(hwnd)):
