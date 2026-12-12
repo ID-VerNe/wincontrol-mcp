@@ -3,10 +3,11 @@
 给 AI agent（如 OpenCode）提供本机鼠标键盘控制：截屏、点击、打字、快捷键、窗口管理。
 两种工作模式：
 
-- **模式 A（agent 当大脑）**：`screenshot` → agent 自己看图算坐标 → `click`/`type_text`。
-- **模式 B（Dexter-1 当手，推荐用于定位）**：`dexter_act(instruction)` → 本地 0.8B VLA 模型
-  看截图自己找目标并点击 → agent 只下指令、不算坐标。键盘仍由 MCP 的
-  `type_text`/`press_key` 负责（Dexter 没有键盘能力）。
+- **模式 A（应急，坐标已知时）**：`screenshot` 只负责看和验证；`click` 仅用于
+  已经由工具返回过的精确坐标。不要从截图里自己估坐标。
+- **模式 B（默认点击路径）**：`dexter_act(instruction)` → 本地 0.8B VLA 模型
+  看截图自己找目标并点击 → agent 只下指令、不算坐标。支持任意显示器（含负
+  坐标）；键盘仍由 MCP 的 `type_text`/`press_key` 负责（Dexter 没有键盘能力）。
 
 输入注入用 Win32 原语（`SendInput` / `mouse_event` / `SetCursorPos`），截屏用 PIL
 `ImageGrab`（屏幕）/ `PrintWindow`（窗口离屏）。仅依赖 `mcp` 和 `Pillow`，仅 Windows。
@@ -18,6 +19,25 @@
 - 直接跑：`python server.py`（stdio MCP）；或注册进 OpenCode（见下节）
 - 自检：`python selftest.py`（只调只读工具，不注入任何输入）
 
+## 命令行用法（给不能注册 MCP 的 agent）
+
+MCP 只是 stdio 传输层，所有能力都能用 `wincontrol_cli.py` 直接调（同一个
+`server.py`，同一套审计与 Dexter 生命周期）：
+
+```bash
+python wincontrol_cli.py info
+python wincontrol_cli.py windows
+python wincontrol_cli.py shot --window "Notepad" --out shot.png
+python wincontrol_cli.py dexter "Click the File menu." --window "Notepad++"
+python wincontrol_cli.py click 120 340 --double
+python wincontrol_cli.py type "hello"
+python wincontrol_cli.py key "ctrl+c"
+python wincontrol_cli.py focus "Notepad" --maximize
+```
+
+`dexter` 子命令同样按需加载服务、10 分钟空闲自动停服；所有变更动作照常写
+`actions.log`。适合豆包工作这类没有“添加本地 MCP server”入口的宿主。
+
 ## 工具（17 个）
 
 | 工具 | 说明 |
@@ -28,7 +48,7 @@
 | `bg_menu` | **后台执行菜单命令**：遍历窗口菜单拿项 ID → post `WM_COMMAND`，无弹窗无鼠标。`path` 用逗号分隔菜单文字，如 `"编辑,全选"` |
 | `bg_scroll` | **后台滚轮**：post `WM_MOUSEWHEEL` 到窗口队列，默认滚窗口中心 |
 | `dexter_act` | 把一句鼠标指令交给本地 Dexter-1 0.8B：截区域→模型定位→执行点击/滚动。见下节 |
-| `click` | 点击 (x, y)，`button`: left/right/middle，`double`: 双击 |
+| `click` | 点击已知的精确坐标（应急入口；视觉定位请用 `dexter_act`）。`button`: left/right/middle，`double`: 双击 |
 | `move` | 移动光标到 (x, y) |
 | `scroll` | 滚轮，`amount` 正上负下（格数） |
 | `drag` | 左键按住 (x1,y1) 拖到 (x2,y2) 释放 |
@@ -42,18 +62,27 @@
 
 ## dexter_act 工作约定（实测得出，重要）
 
-1. **捕获区会被服务端 snap**：Dexter 服务端 `fit_view` 把请求区域吸附到模型 served
-   网格。**只有 (0,0,1280x800) 这个框保证原样通过**；其他尺寸/位置会被改尺寸甚至改
-   偏移（实测 wanted (0,0,1296,1388) → capture (0,182,1296,1023)，直接错过目标）。
-2. 因此 `window=` 的模式是：窗口必须**先停在主屏左上 1280×800 框内**（用
-   `set_window_rect` 摆放），`dexter_act` 检查后按该框精确捕获并先聚焦窗口。
-   窗口不在框内会报清晰错误而不是瞎点。
-3. **指令要引用屏幕上的字面文字**：`Click the 文件(F) menu item.` 命中；位置性描述
+1. **捕获区固定 1280×800（served grid）**：Dexter 服务端 `fit_view` 只对
+   served 尺寸原样放行，与位置无关。1280×800 和 1024×768 都能整除网格；
+   本工具统一用 1280×800，所以捕获框可以落在**任意显示器**（含负坐标），
+   不会再被服务端改尺寸/改偏移。
+2. **窗口模式锚在左上角**：`window=` 会先聚焦窗口，再从窗口左上角截
+   1280×800，并整体滑回虚拟桌面内。菜单/标签/工具栏都在左上，命中率高。
+   窗口比捕获框大且目标在别处时，改用 `x/y/width/height` 指定目标附近区域
+   （工具会把 1280×800 框居中到该区域再裁剪）。
+3. **服务按需加载 / 空闲释放**：首次调用若 8765 没有监听，会用 dexter venv 的
+   `dexter-server.exe serve` 后台启动（日志 `dexter_server.log`，PID 记在
+   `dexter_server.pid`），最多等 90s。冷启动实测 ~55s（首次加载 CUDA 上下文）。
+   **连续 10 分钟没有 `dexter_act` 调用会自动停止服务、释放约 2.7GB 显存**，
+   下次调用再自动加载。环境变量 `WINCONTROL_DEXTER_IDLE_STOP=秒数` 调整
+   （0 关闭），`WINCONTROL_DEXTER_AUTOSTART=0` 关闭自动启动。
+4. **指令要引用屏幕上的字面文字**：`Click the 文件(F) menu item.` 命中；位置性描述
    （"leftmost menu item"）会偏到相邻项。句式统一用 `Click …`，不要写 `Left-click …`
-   （上游 issue #6：显式"左键"句式会输出右键）。
-4. 性能：单次推理 ~600–980ms（RTX 4060 Laptop），一次手势端到端 ~3–5s（含截屏、
+   （上游 issue #6：显式"左键"句式会输出右键）。小字号中文菜单项仍可能定位失败，
+   这时换更大的目标或改用语义词。
+5. 性能：单次推理 ~600–980ms（RTX 4060 Laptop），一次手势端到端 ~2–7s（含截屏、
    稳定等待、前后截图）。比 agent 自己看图快不了太多，但**不需要 agent 算坐标**。
-5. 每次调用在 `actions.log` 留审计行，前后截图存在 `dexter_runs/run_*/`。
+6. 每次调用在 `actions.log` 留审计行，前后截图存在 `dexter_runs/run_*/`。
 
 ## 坐标系
 
@@ -92,6 +121,10 @@ opencode mcp add wincontrol --global -- <python 路径> <server.py 路径>
    | `WINCONTROL_DEXTER_SERVER_DIR` | dexter/server 目录（作为驱动 cwd） | `../dexter/server` |
    | `WINCONTROL_DEXTER_DRIVER` | 驱动脚本路径 | 仓库自带 `dexter_driver.py` |
    | `WINCONTROL_DEXTER_PYTHON` | dexter venv 的 python | `<server_dir>/.venv/Scripts/python.exe` |
+   | `WINCONTROL_DEXTER_AUTOSTART` | 8765 未监听时自动后台拉起服务（`0` 关闭） | `1` |
+   | `WINCONTROL_DEXTER_IDLE_STOP` | 空闲多少秒后停掉自动拉起的服务、释放显存（`0` 不停） | `600` |
+   | `WINCONTROL_DEXTER_HOST` / `_PORT` | 服务地址 | `127.0.0.1` / `8765` |
+   | `WINCONTROL_DEXTER_DEVICE` | 推理设备 | `cuda:0` |
 
    没配好时 `dexter_act` 报清晰错误，不影响其他工具。
 
@@ -105,6 +138,10 @@ opencode mcp add wincontrol --global -- <python 路径> <server.py 路径>
   set_window_rect/dexter_act）的 JSON 审计行
 - `server_stderr.log` — 服务器 stderr；main() 把 fd 2 重定向到此文件，防止父进程
   不读 stderr 管道时大 traceback 塞满缓冲、卡死事件循环（mcp 2.2.0 实测坑）
+- `dexter_server.log` — `dexter_act` 自动拉起的 Dexter 服务日志（冷启动约 55s，
+  端口 8765 就绪后才返回）
+- `dexter_server.pid` — 自动拉起的服务 PID；空闲 10 分钟后 watchdog 用它
+  `taskkill /T /F` 掉整棵进程树并删除该文件
 - `dexter_runs/run_*/` — 每次 dexter_act 的 before/after 截图
 - `selftest.png` — 自检截图
 
@@ -172,8 +209,18 @@ opencode mcp add wincontrol --global -- <python 路径> <server.py 路径>
 回退前台注入（`click`/`dexter_act`）。`SendInput` 是系统级注入、永远前台语义，
 没有"指定窗口"参数。
 
-## 实测闭环（2026-12-12，Notepad++）
+## 实测闭环（2026-12-12）
 
-`set_window_rect` 摆窗 → `dexter_act("Click the 文件(F) menu item.", window=…)`
-→ capture 精确 [0,0,1280,800] → 模型 hover 数次后点 (42,50) → 「文件」菜单打开
-（截图验证）→ `press_key esc` 收菜单 → 窗口恢复最大化。耗时 ~4.5s/手势。
+- 主屏：`set_window_rect` 摆窗 → `dexter_act("Click the 文件(F) menu item.", window=…)`
+  → capture 精确 [0,0,1280,800] → 模型 hover 数次后点 (42,50) → 「文件」菜单打开
+  （截图验证）→ `press_key esc` 收菜单 → 窗口恢复最大化。耗时 ~4.5s/手势。
+- 副屏（第三屏，x=2560 起）：1280×800 大按钮弹窗 → `dexter_act(..., window="Dexter Probe")`
+  → capture [3750,250,1280,800] → 一次推理点 (4079,493) → 按钮回调触发（CLICKED）。
+  区域模式 `dexter_act(..., x/y/width/height=窗口矩形)` → capture [3445,74,1280,800]
+  → 点 (4079,494) → 同样命中。**不再需要先把窗口摆到主屏。**
+- 小目标边界：Notepad++ 的中文小字菜单在副屏首测未命中（模型在工具栏附近探索
+  后点到工具栏）；换成 1280×800 大按钮即稳定命中。Dexter-1 对 <30px 的中文
+  自绘菜单仍不可靠，优先用大目标或含义明确的英文标签。
+- 生命周期（`WINCONTROL_DEXTER_IDLE_STOP=5` 实测）：自动加载 41s → pid 文件写入
+  → 61s 后 watchdog `taskkill /T /F` 停服、pid 文件删除、端口关闭、显存回到 9MiB
+  → 再次调用 35s 重新就绪。默认 600s，即 10 分钟不用自动释放显存。

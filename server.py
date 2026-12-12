@@ -40,8 +40,10 @@ import functools
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
+import threading
 import time
 from ctypes import wintypes
 from datetime import datetime, timezone
@@ -57,6 +59,15 @@ user32 = ctypes.windll.user32
 kernel32 = ctypes.windll.kernel32
 advapi32 = ctypes.windll.advapi32
 gdi32 = ctypes.windll.gdi32
+
+kernel32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+kernel32.OpenProcess.restype = wintypes.HANDLE
+kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+kernel32.CloseHandle.restype = wintypes.BOOL
+kernel32.QueryFullProcessImageNameW.argtypes = [
+    wintypes.HANDLE, wintypes.DWORD, wintypes.LPWSTR, ctypes.POINTER(wintypes.DWORD),
+]
+kernel32.QueryFullProcessImageNameW.restype = wintypes.BOOL
 
 user32.SetWindowPos.argtypes = [
     wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
@@ -244,6 +255,235 @@ DEXTER_PYTHON = os.environ.get(
     "WINCONTROL_DEXTER_PYTHON", os.path.join(DEXTER_SERVER_DIR, ".venv", "Scripts", "python.exe")
 )
 DEXTER_RUNS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dexter_runs")
+# The served input grid Dexter-1 was compiled for. A capture of exactly this
+# size passes the server's fit_view untouched, at ANY desktop position (the
+# fit only depends on the size, not the offset) - so the capture box can sit
+# on any monitor, including negative coordinates.
+DEXTER_CAPTURE_W, DEXTER_CAPTURE_H = 1280, 800
+DEXTER_HOST = os.environ.get("WINCONTROL_DEXTER_HOST", "127.0.0.1")
+DEXTER_PORT = int(os.environ.get("WINCONTROL_DEXTER_PORT", "8765"))
+DEXTER_DEVICE = os.environ.get("WINCONTROL_DEXTER_DEVICE", "cuda:0")
+DEXTER_AUTOSTART = os.environ.get("WINCONTROL_DEXTER_AUTOSTART", "1").lower() not in (
+    "0", "false", "no", "off"
+)
+DEXTER_SERVER_LOG = os.path.join(_HERE, "dexter_server.log")
+# A server we started is stopped after this many idle seconds so its ~2.7GB
+# of VRAM is released; the next dexter_act call loads it again. 0 disables.
+DEXTER_IDLE_STOP = float(os.environ.get("WINCONTROL_DEXTER_IDLE_STOP", "600"))
+DEXTER_PID_FILE = os.path.join(_HERE, "dexter_server.pid")
+_dexter_start_lock = threading.Lock()
+_dexter_pid: int | None = None
+_dexter_last_use = 0.0
+_dexter_starting = False
+_dexter_watchdog_started = False
+
+
+def _pid_alive(pid: int) -> bool:
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    kernel32.CloseHandle(handle)
+    return True
+
+
+def _pid_image_path(pid: int) -> str:
+    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return ""
+    try:
+        size = wintypes.DWORD(1024)
+        buf = ctypes.create_unicode_buffer(size.value)
+        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
+            return ""
+        return buf.value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _read_pid_file() -> int | None:
+    try:
+        with open(DEXTER_PID_FILE, "r", encoding="ascii") as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def _write_pid_file(pid: int | None) -> None:
+    try:
+        if pid is None:
+            os.remove(DEXTER_PID_FILE)
+        else:
+            with open(DEXTER_PID_FILE, "w", encoding="ascii") as fh:
+                fh.write(str(pid))
+    except OSError:
+        pass
+
+
+def _adopt_owned_server() -> None:
+    """Re-attach to a server a previous MCP process started (pid file)."""
+    global _dexter_pid
+    if _dexter_pid is not None and _pid_alive(_dexter_pid):
+        return
+    _dexter_pid = None
+    pid = _read_pid_file()
+    if pid is None:
+        return
+    path = _pid_image_path(pid)
+    if path and os.path.normcase(DEXTER_SERVER_DIR) in os.path.normcase(path):
+        _dexter_pid = pid
+    else:
+        _write_pid_file(None)
+
+
+def _stop_owned_server(pid: int) -> None:
+    subprocess.run(
+        ["taskkill", "/PID", str(pid), "/T", "/F"],
+        capture_output=True,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+    )
+
+
+def _dexter_watchdog() -> None:
+    global _dexter_pid
+    while True:
+        time.sleep(20.0)
+        if DEXTER_IDLE_STOP <= 0 or _dexter_starting:
+            continue
+        _adopt_owned_server()
+        pid = _dexter_pid
+        if pid is None or time.time() - _dexter_last_use < DEXTER_IDLE_STOP:
+            continue
+        _stop_owned_server(pid)
+        if _dexter_pid == pid:
+            _dexter_pid = None
+        _write_pid_file(None)
+
+
+def _start_dexter_watchdog() -> None:
+    global _dexter_watchdog_started
+    if _dexter_watchdog_started:
+        return
+    _dexter_watchdog_started = True
+    threading.Thread(
+        target=_dexter_watchdog, name="dexter-idle-watch", daemon=True
+    ).start()
+
+
+def _dexter_port_open(timeout: float = 0.3) -> bool:
+    """True when the Dexter websocket server answers HTTP (model loaded).
+
+    A bare TCP connect makes websockets log `InvalidMessage: did not receive
+    a valid HTTP request` on every probe, so send a minimal HTTP request and
+    accept any HTTP status line.
+    """
+    try:
+        with socket.create_connection((DEXTER_HOST, DEXTER_PORT), timeout=timeout) as sock:
+            # A valid-looking upgrade to a non-/ws path: the server's route
+            # check answers 404 instead of logging a protocol error.
+            sock.sendall(
+                b"GET /health HTTP/1.1\r\n"
+                b"Host: localhost\r\n"
+                b"Upgrade: websocket\r\n"
+                b"Connection: Upgrade\r\n"
+                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+                b"Sec-WebSocket-Version: 13\r\n\r\n"
+            )
+            return sock.recv(64).startswith(b"HTTP/")
+    except OSError:
+        return False
+
+
+def _ensure_dexter_server() -> None:
+    """Start `dexter-server serve` on first use when nothing is listening.
+
+    Without this, every dexter_act call fails with a bare websocket
+    connection error after the machine reboots / the terminal that hosted the
+    server closes - and the agent falls back to guessing click coordinates.
+    A server started here is stopped by the idle watchdog after
+    DEXTER_IDLE_STOP seconds without use, freeing its VRAM.
+    """
+    global _dexter_last_use, _dexter_pid, _dexter_starting
+    _dexter_last_use = time.time()
+    _start_dexter_watchdog()
+    if _dexter_port_open():
+        _adopt_owned_server()
+        return
+    if not DEXTER_AUTOSTART:
+        raise ToolError(
+            f"Dexter-1 server is not listening on {DEXTER_HOST}:{DEXTER_PORT} and "
+            "WINCONTROL_DEXTER_AUTOSTART=0; start it with `dexter-server serve` "
+            "(see README) and retry"
+        )
+    with _dexter_start_lock:
+        _dexter_starting = True
+        try:
+            if _dexter_port_open():
+                _adopt_owned_server()
+                return
+            if not os.path.exists(DEXTER_PYTHON):
+                raise ToolError(
+                    f"Dexter-1 venv python not found at {DEXTER_PYTHON}; set "
+                    "WINCONTROL_DEXTER_PYTHON (see README)"
+                )
+            exe = os.path.join(os.path.dirname(DEXTER_PYTHON), "dexter-server.exe")
+            if os.path.exists(exe):
+                argv = [exe, "serve"]
+            else:
+                argv = [
+                    DEXTER_PYTHON, "-c",
+                    "import sys; from dexter_server.server import main; "
+                    "sys.exit(main(['serve'] + sys.argv[1:]))",
+                ]
+            argv += ["--host", DEXTER_HOST, "--port", str(DEXTER_PORT), "--device", DEXTER_DEVICE]
+            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
+                subprocess, "DETACHED_PROCESS", 0
+            )
+            popen_env = os.environ.copy()
+            popen_env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
+            model_cache = os.path.join(
+                os.path.expanduser("~"), ".cache", "huggingface", "hub",
+                "models--SteelmanLabs--Dexter-1-0.8B",
+            )
+            if os.path.isdir(model_cache):
+                popen_env.setdefault("HF_HUB_OFFLINE", "1")
+            with open(DEXTER_SERVER_LOG, "ab") as log:
+                proc = subprocess.Popen(
+                    argv,
+                    cwd=DEXTER_SERVER_DIR,
+                    stdin=subprocess.DEVNULL,
+                    stdout=log,
+                    stderr=subprocess.STDOUT,
+                    creationflags=flags,
+                    env=popen_env,
+                )
+            _dexter_pid = proc.pid
+            _write_pid_file(proc.pid)
+            deadline = time.time() + 90
+            while time.time() < deadline:
+                if _dexter_port_open():
+                    # Count idle time from readiness, not from before the ~55s load,
+                    # or the watchdog would stop the server mid-startup.
+                    _dexter_last_use = time.time()
+                    return
+                if proc.poll() is not None:
+                    _dexter_pid = None
+                    _write_pid_file(None)
+                    raise ToolError(
+                        f"Dexter-1 server exited with code {proc.returncode} before "
+                        f"listening; check {DEXTER_SERVER_LOG}"
+                    )
+                time.sleep(0.5)
+            _stop_owned_server(proc.pid)
+            _dexter_pid = None
+            _write_pid_file(None)
+            raise ToolError(
+                f"Dexter-1 server did not start listening on {DEXTER_HOST}:{DEXTER_PORT} "
+                f"within 90s; check {DEXTER_SERVER_LOG}"
+            )
+        finally:
+            _dexter_starting = False
 
 
 # ------------------------------------------------------------ input plumbing
@@ -514,12 +754,13 @@ server = MCPServer(
     name="wincontrol",
     instructions=(
         "Control this Windows machine's mouse and keyboard. "
-        "screenshot() returns the screen as an image; all coordinate arguments share that "
-        "space (virtual desktop, physical pixels, all monitors). Typical loop: screenshot -> "
-        "click/type -> screenshot again to verify. "
-        "To locate a target without computing pixels yourself, prefer "
-        "dexter_act(instruction, window=...): the local Dexter-1 0.8B model looks at the "
-        "capture and clicks; verify with screenshot() afterwards. "
+        "RULE: to click anything you located visually, call dexter_act(instruction, "
+        "window=...) - the local Dexter-1 0.8B model finds the target and clicks it. "
+        "Do NOT compute pixel coordinates from screenshot(); that is guessing and misses. "
+        "click() is only for coordinates already returned by a tool (e.g. dexter_act output). "
+        "Typical loop: dexter_act -> screenshot to verify -> type_text/press_key as needed. "
+        "All coordinate arguments share the virtual-desktop physical-pixel space; "
+        "dexter_act works on every monitor, including negative coordinates. "
         "Elevated (admin) windows reject injected input unless this server itself runs "
         "elevated; system_info() reports that. "
         "Every mutating action is logged to actions.log next to the server file."
@@ -540,6 +781,9 @@ def screenshot(
     quality: int = 90,
 ) -> list[TextContent | ImageContent]:
     """Capture the screen and return it as an image.
+
+    For looking and for verifying what happened - do NOT estimate click
+    coordinates from the image; hand the target to dexter_act() instead.
 
     Region selection, in priority order: `window` (title substring -> that
     window's rectangle), explicit x/y/width/height, or the whole virtual
@@ -787,7 +1031,12 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
 @server.tool()
 @safe
 def click(x: int, y: int, button: str = "left", double: bool = False) -> str:
-    """Click at (x, y), moving the cursor there first.
+    """Click at an exact pixel you already know (escape hatch, use sparingly).
+
+    NEVER estimate x/y by eyeballing a screenshot - that is what
+    dexter_act() is for. Legitimate uses: re-clicking a point returned by an
+    earlier tool result (dexter_act capture, an app's own coordinates), or a
+    target whose pixel position is known exactly from the app/API.
 
     button: 'left' (default), 'right' or 'middle'. double=True performs a
     double-click. Works on normal windows; elevated windows reject it unless
@@ -1026,53 +1275,54 @@ def dexter_act(
 ) -> str:
     """Let the local Dexter-1 0.8B VLA model locate and click for you.
 
-    Instead of computing pixel coordinates yourself, give a short mouse
-    instruction ("Click the File menu.", "Scroll down.") plus a capture
-    region; this tool sends it to the Dexter-1 server (ws://127.0.0.1:8765),
-    executes the predicted gesture (left/right click, scroll, move) and
-    returns what happened. Keyboard input stays with press_key/type_text.
+    This is the DEFAULT way to click something you identified visually. Do
+    NOT compute pixel coordinates from a screenshot yourself - pass a short
+    mouse instruction ("Click the File menu.", "Click the Submit button.")
+    and this tool finds the target with the local 0.8B model and executes
+    the gesture (left/right click, scroll, move). Keyboard input stays with
+    press_key/type_text.
 
-    Capture region: `window` (title substring) captures that window's
-    rectangle and focuses it first; otherwise explicit x/y/width/height, or
-    the default top-left 1280x800. The window must sit on the primary
-    monitor (the driver cannot capture negative coordinates). Note the
-    Dexter server snaps the requested region to its served input grids
-    (fit_view), so the capture in the result may differ slightly from what
-    was requested; (0,0,1280x800) is known to come back exact. Verify what
-    the model saw with screenshot() over the returned capture region.
+    Capture region: `window` (title substring) focuses that window and
+    captures a 1280x800 box anchored at its top-left; explicit x/y/width/
+    height captures a 1280x800 box centered on that area; otherwise the
+    primary screen's top-left. The box may sit on any monitor (negative
+    coordinates too) and is always slid back inside the virtual desktop.
+    The served 1280x800 size passes the Dexter server's fit_view untouched,
+    so the reported capture is exactly what the model saw. If the window is
+    bigger than the box and the target lies outside it, pass x/y/width/
+    height around the target instead.
     type_after / press_enter type text after the click.
     """
     if not os.path.exists(DEXTER_PYTHON) or not os.path.exists(DEXTER_DRIVER):
         raise ToolError(f"Dexter-1 driver/venv not found under {DEXTER_SERVER_DIR}")
-    sw = user32.GetSystemMetrics(0)
-    sh = user32.GetSystemMetrics(1)
+    global _dexter_last_use
+    _ensure_dexter_server()
+    vx, vy, vw, vh = _virtual_rect()
+    w, h = min(DEXTER_CAPTURE_W, vw), min(DEXTER_CAPTURE_H, vh)
+    if w <= 0 or h <= 0:
+        raise ValueError("the virtual desktop is smaller than the capture grid")
+
+    def _place(ax: int, ay: int) -> tuple[int, int]:
+        """Slide the w x h capture box so it contains (ax, ay), on desktop."""
+        return min(max(ax, vx), vx + vw - w), min(max(ay, vy), vy + vh - h)
+
     if window:
         hwnd = _find_window(window)
         if hwnd is None:
             raise ValueError(f"no visible window matching {window!r}; use window_list()")
         r = RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(r))
-        cap_w, cap_h = min(1280, sw), min(800, sh)
-        if r.left < 0 or r.top < 0 or r.right > cap_w or r.bottom > cap_h:
-            raise ValueError(
-                f"window {window!r} at [{r.left}, {r.top}, {r.right}, {r.bottom}] does not fit "
-                f"inside the top-left {cap_w}x{cap_h} of the primary monitor; park it there with "
-                "set_window_rect() first - the Dexter server snaps capture regions to served "
-                "input grids, so only the exact 1280x800 box is guaranteed"
-            )
-        cx, cy, w, h = 0, 0, cap_w, cap_h
         _focus_only(hwnd)
         time.sleep(0.25)
+        # Anchor at the window's top-left (menus/tabs/toolbars live there) and
+        # slide the box back onto the desktop. Works on any monitor: the
+        # served-size capture passes fit_view unchanged wherever it sits.
+        cx, cy = _place(r.left, r.top)
     elif all(v is not None for v in (x, y, width, height)):
-        cx, cy, w, h = int(x), int(y), int(width), int(height)
-        if cx < 0 or cy < 0:
-            raise ValueError("capture x/y must be >= 0 (primary-monitor space)")
-        w, h = min(w, sw - cx), min(h, sh - cy)
+        # Center the served-size box on the requested area, then clip.
+        cx, cy = _place(int(x) + (int(width) - w) // 2, int(y) + (int(height) - h) // 2)
     else:
-        cx, cy = 0, 0
-        w, h = min(1280, sw), min(800, sh)
-    if w <= 0 or h <= 0:
-        raise ValueError("capture region is empty after clipping to the primary monitor")
+        cx, cy = _place(0, 0)
 
     if not os.path.exists(DEXTER_DRIVER):
         raise ToolError(
@@ -1102,35 +1352,40 @@ def dexter_act(
     if press_enter:
         argv.append("--press-enter")
     try:
-        proc = subprocess.run(
-            argv,
-            cwd=DEXTER_SERVER_DIR,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=max_seconds + 120,
+        try:
+            proc = subprocess.run(
+                argv,
+                cwd=DEXTER_SERVER_DIR,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=max_seconds + 120,
+            )
+        except subprocess.TimeoutExpired:
+            raise ToolError(f"Dexter-1 did not finish within {max_seconds + 120}s")
+        result = None
+        for line in (proc.stdout or "").splitlines():
+            if line.startswith("RESULT_JSON "):
+                result = json.loads(line[len("RESULT_JSON "):])
+        if result is None:
+            tail = (proc.stderr or proc.stdout or "")[-400:]
+            raise ToolError(f"dexter_driver exited {proc.returncode} without RESULT_JSON: {tail}")
+        _audit(
+            "dexter_act",
+            {
+                "instruction": instruction,
+                "window": window,
+                "capture": [cx, cy, w, h],
+                "executed": result.get("executed"),
+                "finished": result.get("finished"),
+            },
         )
-    except subprocess.TimeoutExpired:
-        raise ToolError(f"Dexter-1 did not finish within {max_seconds + 120}s")
-    result = None
-    for line in (proc.stdout or "").splitlines():
-        if line.startswith("RESULT_JSON "):
-            result = json.loads(line[len("RESULT_JSON "):])
-    if result is None:
-        tail = (proc.stderr or proc.stdout or "")[-400:]
-        raise ToolError(f"dexter_driver exited {proc.returncode} without RESULT_JSON: {tail}")
-    _audit(
-        "dexter_act",
-        {
-            "instruction": instruction,
-            "window": window,
-            "capture": [cx, cy, w, h],
-            "executed": result.get("executed"),
-            "finished": result.get("finished"),
-        },
-    )
-    return json.dumps(result, ensure_ascii=False)
+        return json.dumps(result, ensure_ascii=False)
+    finally:
+        # The idle countdown starts when the last call FINISHES, so a long
+        # gesture never counts against the 10 minutes.
+        _dexter_last_use = time.time()
 
 
 def main() -> int:

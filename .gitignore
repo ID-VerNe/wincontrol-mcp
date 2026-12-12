@@ -3,5 +3,7 @@ __pycache__/
 *.pyc
 actions.log
 server_stderr.log
+dexter_server.log
+dexter_server.pid
 selftest.png
 dexter_runs/

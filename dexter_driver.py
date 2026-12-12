@@ -138,6 +138,16 @@ def primary_screen() -> tuple[int, int]:
     return user32.GetSystemMetrics(0), user32.GetSystemMetrics(1)
 
 
+def virtual_screen() -> tuple[int, int, int, int]:
+    """Virtual desktop rect across all monitors (may start at negative x/y)."""
+    return (
+        user32.GetSystemMetrics(76),  # SM_XVIRTUALSCREEN
+        user32.GetSystemMetrics(77),  # SM_YVIRTUALSCREEN
+        user32.GetSystemMetrics(78),  # SM_CXVIRTUALSCREEN
+        user32.GetSystemMetrics(79),  # SM_CYVIRTUALSCREEN
+    )
+
+
 def cursor_pos() -> tuple[int, int]:
     pt = POINT()
     user32.GetCursorPos(ctypes.byref(pt))
@@ -219,7 +229,7 @@ def grab_jpeg(
     box: tuple[int, int, int, int] | None = None,
 ) -> tuple[bytes, Image.Image]:
     img = ImageGrab.grab(
-        bbox=(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h), all_screens=False
+        bbox=(rect.x, rect.y, rect.x + rect.w, rect.y + rect.h), all_screens=True
     )
     if img.size != (rect.w, rect.h):
         img = img.resize((rect.w, rect.h))
@@ -335,14 +345,15 @@ def main() -> int:
     args = parser.parse_args()
 
     enable_dpi_awareness()
-    sw, sh = primary_screen()
+    vx, vy, vw, vh = virtual_screen()
     ww, wh = (int(v) for v in args.wanted.lower().split("x"))
-    display = thin.Rect(0, 0, sw, sh)
-    wanted = thin.Rect(
-        max(0, args.capture_x), max(0, args.capture_y),
-        min(ww, sw - max(0, args.capture_x)),
-        min(wh, sh - max(0, args.capture_y)),
-    )
+    # The capture box may sit on any monitor, negative coordinates included;
+    # slide it back inside the virtual desktop if the caller overshot.
+    ww, wh = min(ww, vw), min(wh, vh)
+    capture_x = min(max(args.capture_x, vx), vx + vw - ww)
+    capture_y = min(max(args.capture_y, vy), vy + vh - wh)
+    display = thin.Rect(vx, vy, vw, vh)
+    wanted = thin.Rect(capture_x, capture_y, ww, wh)
 
     hwnd = None
     if args.fit_title:
