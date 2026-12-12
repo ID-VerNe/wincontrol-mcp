@@ -1069,11 +1069,14 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
         x = (r.left + r.right) // 2
         y = (r.top + r.bottom) // 2
     cx, cy = _client_point(hwnd, x, y)
-    delta = int(amount) * 120
+    delta = max(-32768, min(32767, int(amount) * 120))
+    # WM_MOUSEMOVE carries client coordinates, but WM_MOUSEWHEEL's lParam is
+    # screen coordinates per Win32 (even for posted messages), and its delta is
+    # a signed 16-bit value in the high word of wParam.
     user32.PostMessageW(wintypes.HWND(hwnd), WM_MOUSEMOVE, 0,
                         ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
-    user32.PostMessageW(wintypes.HWND(hwnd), WM_MOUSEWHEEL, delta << 16,
-                        ((cy & 0xFFFF) << 16) | (cx & 0xFFFF))
+    user32.PostMessageW(wintypes.HWND(hwnd), WM_MOUSEWHEEL, (delta & 0xFFFF) << 16,
+                        ((y & 0xFFFF) << 16) | (x & 0xFFFF))
     _audit("bg_scroll", {"title": title, "screen": [x, y], "amount": amount})
     return f"posted {amount} wheel ticks to {title!r} at client ({cx}, {cy}); cursor untouched"
 
