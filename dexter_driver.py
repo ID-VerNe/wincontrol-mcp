@@ -101,7 +101,12 @@ VK_RETURN = 0x0D
 
 def send_inputs(inputs: list[INPUT]) -> None:
     array = (INPUT * len(inputs))(*inputs)
-    user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
+    n = user32.SendInput(len(inputs), array, ctypes.sizeof(INPUT))
+    if n != len(inputs):
+        raise OSError(
+            f"SendInput accepted {n}/{len(inputs)} events "
+            f"(lastError={ctypes.windll.kernel32.GetLastError()})"
+        )
 
 
 def key_event(vk: int, flags: int = 0) -> INPUT:
@@ -350,7 +355,14 @@ def main() -> int:
 
     enable_dpi_awareness()
     vx, vy, vw, vh = virtual_screen()
-    ww, wh = (int(v) for v in args.wanted.lower().split("x"))
+    try:
+        ww, wh = (int(v) for v in args.wanted.lower().split("x"))
+    except (TypeError, ValueError):
+        print(f"RESULT_JSON {json.dumps({'error': f'invalid --wanted {args.wanted!r}; expected WxH'})}")
+        return 4
+    if ww <= 0 or wh <= 0:
+        print(f"RESULT_JSON {json.dumps({'error': f'invalid --wanted size {ww}x{wh}'})}")
+        return 4
     # The capture box may sit on any monitor, negative coordinates included;
     # slide it back inside the virtual desktop if the caller overshot.
     ww, wh = min(ww, vw), min(wh, vh)
@@ -446,6 +458,9 @@ def main() -> int:
         next_frame = started
         finished = False
         while time.perf_counter() - started < args.max_seconds and not finished:
+            if receiver.closed and receiver.messages.empty():
+                print(f"RESULT_JSON {json.dumps({'error': 'dexter websocket closed while waiting for actions'})}")
+                return 2
             now = time.perf_counter()
             if now < next_frame:
                 time.sleep(min(0.01, next_frame - now))
