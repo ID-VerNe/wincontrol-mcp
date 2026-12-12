@@ -1,0 +1,140 @@
+# 工具参考
+
+## 坐标系
+
+所有坐标参数都是**虚拟桌面物理像素**，与 `GetCursorPos` 同一空间：
+
+- 进程是 per-monitor v2 DPI aware，缩放不会影响坐标
+- 虚拟桌面可跨越负坐标（副屏在左侧时 `x` 从 -2560 开始）
+- 布局用 `system_info` 查
+
+## 截图与查看
+
+### screenshot
+
+```text
+screenshot(x?, y?, width?, height?, window?, max_side=0, fmt="png", quality=90)
+```
+
+区域优先级：`window`（标题子串 → 窗口矩形）> 显式 `x/y/width/height` > 整个虚拟桌面。
+
+- `max_side`：最长边超过该值时等比缩小
+- `fmt="jpeg"` + `quality`：压缩载荷，适合大屏
+- 返回 `[TextContent, ImageContent]`，文本里有捕获区域、实际尺寸、光标位置
+- 区域四值必须成组；窗口不可见/最小化时报错
+
+**不要**从截图里估点击坐标——用 `dexter_act`。
+
+### window_image
+
+```text
+window_image(title, max_side=0, fmt="png", quality=90)
+```
+
+PrintWindow(`PW_RENDERFULLCONTENT`) 离屏渲染，窗口被遮挡也能截，不抢前台。
+
+- 最小化窗口直接拒绝（无渲染内容）
+- 部分硬件加速窗口离屏绘制为空，回退到屏幕抓取（要求窗口可见），返回文本标注来源
+- 只负责"看"，操作走 `bg_*`
+
+## 点击与输入
+
+### dexter_act（默认点击入口）
+
+```text
+dexter_act(instruction, window?, x?, y?, width?, height?,
+           cursor_x?, cursor_y?, type_after?, press_enter=False, max_seconds=30)
+```
+
+- `instruction`：一句鼠标指令，引用屏幕上的字面文字，如 `Click the 文件(F) menu item.`
+- `window`：标题子串；先聚焦，再从窗口左上角截 1280×800
+- `x/y/width/height`：把 1280×800 捕获框居中到该区域；四值必须成组
+- `window` 与区域参数互斥
+- `max_seconds`：5–120，默认 30
+- `type_after` / `press_enter`：点击成功后输入文本 / 回车
+- 返回 driver 的 `RESULT_JSON`：`capture`、`executed`（每个手势及坐标）、`finished`、前后截图路径
+
+### click
+
+```text
+click(x, y, button="left", double=False)
+```
+
+仅用于**已知精确坐标**（例如上一次 `dexter_act` 返回的点）。越界直接报错，不注入。
+
+### move / scroll / drag
+
+```text
+move(x, y)
+scroll(x, y, amount)            # amount 正上负下，单位格
+drag(x1, y1, x2, y2, steps=12)  # 左键按住拖动
+```
+
+### type_text / press_key
+
+```text
+type_text(text)     # Unicode，含中文/emoji，按 UTF-16 代理对发送
+press_key(keys)     # "enter" "ctrl+c" "alt+tab" "win+r" "f5" ...
+```
+
+`press_key` 的修饰键（ctrl/alt/shift/win）会按住，最后按主键后逆序释放。
+
+## 后台操作
+
+### bg_click
+
+```text
+bg_click(title, x, y, button="left", double=False, menu=False)
+```
+
+向窗口消息队列 post 鼠标消息，物理光标不动、窗口不聚焦。
+
+- `menu=False`：客户区点击，坐标转客户区后 post `WM_LBUTTONDOWN/UP`
+- `menu=True`：非客户区（原生菜单栏），post `WM_NCLBUTTONDOWN/UP` + `HTMENU`
+
+### bg_menu
+
+```text
+bg_menu(title, path)     # path 用逗号分隔，如 "编辑,全选"
+```
+
+遍历 `GetMenu`/`GetSubMenu`/`GetMenuItemID`，向叶子项 post `WM_COMMAND`。无弹窗、无鼠标、不抢焦点。
+
+### bg_scroll
+
+```text
+bg_scroll(title, amount, x?, y?)
+```
+
+post `WM_MOUSEMOVE` + `WM_MOUSEWHEEL`；不传坐标时用窗口中心。
+
+## 窗口与系统
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `window_list` | — | 标题、pid、rect、是否前台 |
+| `focus_window` | `title, restore=False, maximize=False` | 切前台，可恢复/最大化 |
+| `set_window_rect` | `title, x, y, width, height` | 先解除最大化再落位，回读真实矩形 |
+| `cursor_pos` | — | 当前光标 |
+| `system_info` | — | 虚拟桌面、主屏、DPI、提权、光标 |
+
+## 后台能力矩阵
+
+| 目标 | post 鼠标消息 | `bg_menu`（WM_COMMAND） | 前台注入 |
+|---|---|---|---|
+| 原生菜单栏项 | 无效 | ✓ | ✓ |
+| Win32 标准控件/编辑区 | 不稳定 | — | ✓ |
+| 自绘控件（标签栏等） | 无效 | — | ✓ |
+| Chromium/Electron | 基本无效 | 视菜单暴露情况 | ✓（或 UIA） |
+
+实测结论：
+
+1. 最大化窗口的客户区起点比 `rect.top` 低约 54px；`bg_click` 收物理坐标、内部 `ScreenToClient`，调用方按屏幕像素给即可。
+2. 原生菜单栏在非客户区，post 鼠标消息拉不出弹窗；可靠路径只有 `WM_COMMAND`。
+3. Scintilla 可能忽略非激活窗口的 post 鼠标消息，编辑区点击只能算"疑似生效"。
+
+## 错误语义
+
+- 参数错误抛 `ValueError`，MCP 层显示为 `ToolError`，消息保留
+- 坐标越界、窗口不存在、Dexter 未配置都在副作用发生前失败
+- 审计写入失败不会影响工具结果
