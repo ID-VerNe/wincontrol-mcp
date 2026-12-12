@@ -48,7 +48,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent
 from PIL import ImageGrab
 
-from wincontrol_mcp.audit import audit as _audit
+from wincontrol_mcp.audit import audit as _audit, text_payload as _text_payload
 from wincontrol_mcp.config import SERVER_STDERR_LOG
 from wincontrol_mcp.dexter.service import (
     DEXTER_CAPTURE_H,
@@ -475,7 +475,7 @@ def type_text(text: str) -> str:
     if not text:
         raise ValueError("text is empty")
     input_type_text(text, 0.015)
-    _audit("type_text", {"text": text, "len": len(text)})
+    _audit("type_text", _text_payload(text))
     return f"typed {len(text)} characters"
 
 
