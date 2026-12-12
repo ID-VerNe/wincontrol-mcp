@@ -324,25 +324,34 @@ def _write_pid_file(pid: int | None) -> None:
 def _adopt_owned_server() -> None:
     """Re-attach to a server a previous MCP process started (pid file)."""
     global _dexter_pid
-    if _dexter_pid is not None and _pid_alive(_dexter_pid):
-        return
-    _dexter_pid = None
+    owned_root = os.path.normcase(os.path.abspath(DEXTER_SERVER_DIR))
+    if _dexter_pid is not None:
+        # Re-check the image path every time: a stale pid can be reused by an
+        # unrelated process, and the watchdog would then kill that process.
+        path = _pid_image_path(_dexter_pid)
+        if path and owned_root in os.path.normcase(os.path.abspath(path)):
+            return
+        _dexter_pid = None
     pid = _read_pid_file()
     if pid is None:
         return
     path = _pid_image_path(pid)
-    if path and os.path.normcase(DEXTER_SERVER_DIR) in os.path.normcase(path):
+    if path and owned_root in os.path.normcase(os.path.abspath(path)):
         _dexter_pid = pid
     else:
         _write_pid_file(None)
 
 
-def _stop_owned_server(pid: int) -> None:
-    subprocess.run(
-        ["taskkill", "/PID", str(pid), "/T", "/F"],
-        capture_output=True,
-        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-    )
+def _stop_owned_server(pid: int) -> bool:
+    try:
+        proc = subprocess.run(
+            ["taskkill", "/PID", str(pid), "/T", "/F"],
+            capture_output=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return False
+    return proc.returncode == 0
 
 
 def _dexter_watchdog() -> None:
@@ -351,14 +360,23 @@ def _dexter_watchdog() -> None:
         time.sleep(20.0)
         if DEXTER_IDLE_STOP <= 0 or _dexter_starting:
             continue
-        _adopt_owned_server()
-        pid = _dexter_pid
-        if pid is None or time.time() - _dexter_last_use < DEXTER_IDLE_STOP:
+        if time.time() - _dexter_last_use < DEXTER_IDLE_STOP:
             continue
-        _stop_owned_server(pid)
-        if _dexter_pid == pid:
-            _dexter_pid = None
-        _write_pid_file(None)
+        # Re-check under the start lock: a dexter_act may have just passed the
+        # port probe and be about to use the server we are about to kill.
+        with _dexter_start_lock:
+            if _dexter_starting or time.time() - _dexter_last_use < DEXTER_IDLE_STOP:
+                continue
+            _adopt_owned_server()
+            pid = _dexter_pid
+            if pid is None:
+                continue
+            if not _stop_owned_server(pid):
+                # Keep the pid file; the next tick retries the kill.
+                continue
+            if _dexter_pid == pid:
+                _dexter_pid = None
+            _write_pid_file(None)
 
 
 def _start_dexter_watchdog() -> None:
@@ -1355,9 +1373,20 @@ def dexter_act(
         hwnd = _find_window(window)
         if hwnd is None:
             raise ValueError(f"no visible window matching {window!r}; use window_list()")
+        if user32.IsIconic(wintypes.HWND(hwnd)):
+            # A minimized window has no rendered content; restore before the
+            # capture or the model sees the desktop behind it.
+            user32.ShowWindow(wintypes.HWND(hwnd), SW_RESTORE)
+            time.sleep(0.35)
         r = RECT()
         user32.GetWindowRect(hwnd, ctypes.byref(r))
-        _focus_only(hwnd)
+        if not _focus_only(hwnd):
+            time.sleep(0.1)
+            if not _focus_only(hwnd):
+                raise ToolError(
+                    f"could not bring {window!r} to the foreground (SetForegroundWindow "
+                    "refused); click the window once or focus it manually, then retry"
+                )
         time.sleep(0.25)
         # Anchor at the window's top-left (menus/tabs/toolbars live there) and
         # slide the box back onto the desktop. Works on any monitor: the
