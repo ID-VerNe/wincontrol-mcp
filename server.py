@@ -37,16 +37,13 @@ from __future__ import annotations
 import base64
 import ctypes
 import functools
-import io
 import json
 import os
-import socket
 import subprocess
 import sys
-import threading
 import time
 from ctypes import wintypes
-from datetime import datetime, timezone
+from datetime import datetime
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
@@ -94,6 +91,19 @@ from win32_common import (
     virtual_screen,
 )
 
+from audit import audit as _audit
+from capture import encode_image as _encode_image, print_window as _print_window
+from dexter_service import (
+    DEXTER_CAPTURE_H,
+    DEXTER_CAPTURE_W,
+    DEXTER_DRIVER,
+    DEXTER_PYTHON,
+    DEXTER_RUNS,
+    DEXTER_SERVER_DIR,
+    ensure_server as _ensure_dexter_server,
+    touch as _dexter_touch,
+)
+
 # --------------------------------------------------------------- Win32 setup
 
 advapi32 = ctypes.windll.advapi32
@@ -133,8 +143,6 @@ gdi32.CreateDIBSection.restype = wintypes.HBITMAP
 gdi32.DeleteObject.argtypes = [wintypes.HGDIOBJ]
 gdi32.DeleteDC.argtypes = [wintypes.HDC]
 
-PW_RENDERFULLCONTENT = 2
-
 WM_MOUSEMOVE = 0x0200
 WM_LBUTTONDOWN = 0x0201
 WM_LBUTTONUP = 0x0202
@@ -151,22 +159,6 @@ MK_RBUTTON = 0x0008
 MK_MBUTTON = 0x0010
 
 user32.PostMessageW.argtypes = [wintypes.HWND, ctypes.c_uint, wintypes.WPARAM, wintypes.LPARAM]
-
-
-class BITMAPINFOHEADER(ctypes.Structure):
-    _fields_ = [
-        ("biSize", wintypes.DWORD),
-        ("biWidth", ctypes.c_long),
-        ("biHeight", ctypes.c_long),
-        ("biPlanes", wintypes.WORD),
-        ("biBitCount", wintypes.WORD),
-        ("biCompression", wintypes.DWORD),
-        ("biSizeImage", wintypes.DWORD),
-        ("biXPelsPerMeter", ctypes.c_long),
-        ("biYPelsPerMeter", ctypes.c_long),
-        ("biClrUsed", wintypes.DWORD),
-        ("biClrImportant", wintypes.DWORD),
-    ]
 
 
 enable_dpi_awareness()
@@ -187,272 +179,6 @@ _VK = {
     "win": 0x5B, "windows": 0x5B, "super": 0x5B, "meta": 0x5B,
 }
 
-LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "actions.log")
-_audit_lock = threading.Lock()
-
-# Dexter-1 closed-loop driver (bundled: dexter_driver.py next to this file).
-# Optional: set WINCONTROL_DEXTER_SERVER_DIR / WINCONTROL_DEXTER_DRIVER /
-# WINCONTROL_DEXTER_PYTHON to override. DEXTER_SERVER_DIR defaults to a `dexter`
-# clone sitting next to this directory (../dexter/server).
-_HERE = os.path.dirname(os.path.abspath(__file__))
-_PARENT = os.path.dirname(_HERE)
-DEXTER_SERVER_DIR = os.environ.get(
-    "WINCONTROL_DEXTER_SERVER_DIR", os.path.join(_PARENT, "dexter", "server")
-)
-DEXTER_DRIVER = os.environ.get(
-    "WINCONTROL_DEXTER_DRIVER", os.path.join(_HERE, "dexter_driver.py")
-)
-DEXTER_PYTHON = os.environ.get(
-    "WINCONTROL_DEXTER_PYTHON", os.path.join(DEXTER_SERVER_DIR, ".venv", "Scripts", "python.exe")
-)
-DEXTER_RUNS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "dexter_runs")
-# The served input grid Dexter-1 was compiled for. A capture of exactly this
-# size passes the server's fit_view untouched, at ANY desktop position (the
-# fit only depends on the size, not the offset) - so the capture box can sit
-# on any monitor, including negative coordinates.
-DEXTER_CAPTURE_W, DEXTER_CAPTURE_H = 1280, 800
-DEXTER_HOST = os.environ.get("WINCONTROL_DEXTER_HOST", "127.0.0.1")
-DEXTER_PORT = int(os.environ.get("WINCONTROL_DEXTER_PORT", "8765"))
-DEXTER_DEVICE = os.environ.get("WINCONTROL_DEXTER_DEVICE", "cuda:0")
-DEXTER_AUTOSTART = os.environ.get("WINCONTROL_DEXTER_AUTOSTART", "1").lower() not in (
-    "0", "false", "no", "off"
-)
-DEXTER_SERVER_LOG = os.path.join(_HERE, "dexter_server.log")
-# A server we started is stopped after this many idle seconds so its ~2.7GB
-# of VRAM is released; the next dexter_act call loads it again. 0 disables.
-DEXTER_IDLE_STOP = float(os.environ.get("WINCONTROL_DEXTER_IDLE_STOP", "600"))
-DEXTER_PID_FILE = os.path.join(_HERE, "dexter_server.pid")
-_dexter_start_lock = threading.Lock()
-_dexter_pid: int | None = None
-_dexter_last_use = 0.0
-_dexter_starting = False
-_dexter_watchdog_started = False
-
-
-def _pid_alive(pid: int) -> bool:
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return False
-    kernel32.CloseHandle(handle)
-    return True
-
-
-def _pid_image_path(pid: int) -> str:
-    PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
-    handle = kernel32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-    if not handle:
-        return ""
-    try:
-        size = wintypes.DWORD(1024)
-        buf = ctypes.create_unicode_buffer(size.value)
-        if not kernel32.QueryFullProcessImageNameW(handle, 0, buf, ctypes.byref(size)):
-            return ""
-        return buf.value
-    finally:
-        kernel32.CloseHandle(handle)
-
-
-def _read_pid_file() -> int | None:
-    try:
-        with open(DEXTER_PID_FILE, "r", encoding="ascii") as fh:
-            return int(fh.read().strip())
-    except (OSError, ValueError):
-        return None
-
-
-def _write_pid_file(pid: int | None) -> None:
-    try:
-        if pid is None:
-            os.remove(DEXTER_PID_FILE)
-        else:
-            with open(DEXTER_PID_FILE, "w", encoding="ascii") as fh:
-                fh.write(str(pid))
-    except OSError:
-        pass
-
-
-def _adopt_owned_server() -> None:
-    """Re-attach to a server a previous MCP process started (pid file)."""
-    global _dexter_pid
-    owned_root = os.path.normcase(os.path.abspath(DEXTER_SERVER_DIR))
-    if _dexter_pid is not None:
-        # Re-check the image path every time: a stale pid can be reused by an
-        # unrelated process, and the watchdog would then kill that process.
-        path = _pid_image_path(_dexter_pid)
-        if path and owned_root in os.path.normcase(os.path.abspath(path)):
-            return
-        _dexter_pid = None
-    pid = _read_pid_file()
-    if pid is None:
-        return
-    path = _pid_image_path(pid)
-    if path and owned_root in os.path.normcase(os.path.abspath(path)):
-        _dexter_pid = pid
-    else:
-        _write_pid_file(None)
-
-
-def _stop_owned_server(pid: int) -> bool:
-    try:
-        proc = subprocess.run(
-            ["taskkill", "/PID", str(pid), "/T", "/F"],
-            capture_output=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-        )
-    except OSError:
-        return False
-    return proc.returncode == 0
-
-
-def _dexter_watchdog() -> None:
-    global _dexter_pid
-    while True:
-        time.sleep(20.0)
-        if DEXTER_IDLE_STOP <= 0 or _dexter_starting:
-            continue
-        if time.time() - _dexter_last_use < DEXTER_IDLE_STOP:
-            continue
-        # Re-check under the start lock: a dexter_act may have just passed the
-        # port probe and be about to use the server we are about to kill.
-        with _dexter_start_lock:
-            if _dexter_starting or time.time() - _dexter_last_use < DEXTER_IDLE_STOP:
-                continue
-            _adopt_owned_server()
-            pid = _dexter_pid
-            if pid is None:
-                continue
-            if not _stop_owned_server(pid):
-                # Keep the pid file; the next tick retries the kill.
-                continue
-            if _dexter_pid == pid:
-                _dexter_pid = None
-            _write_pid_file(None)
-
-
-def _start_dexter_watchdog() -> None:
-    global _dexter_watchdog_started
-    if _dexter_watchdog_started:
-        return
-    _dexter_watchdog_started = True
-    threading.Thread(
-        target=_dexter_watchdog, name="dexter-idle-watch", daemon=True
-    ).start()
-
-
-def _dexter_port_open(timeout: float = 0.3) -> bool:
-    """True when the Dexter websocket server answers HTTP (model loaded).
-
-    A bare TCP connect makes websockets log `InvalidMessage: did not receive
-    a valid HTTP request` on every probe, so send a minimal HTTP request and
-    accept any HTTP status line.
-    """
-    try:
-        with socket.create_connection((DEXTER_HOST, DEXTER_PORT), timeout=timeout) as sock:
-            # A valid-looking upgrade to a non-/ws path: the server's route
-            # check answers 404 instead of logging a protocol error.
-            sock.sendall(
-                b"GET /health HTTP/1.1\r\n"
-                b"Host: localhost\r\n"
-                b"Upgrade: websocket\r\n"
-                b"Connection: Upgrade\r\n"
-                b"Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
-                b"Sec-WebSocket-Version: 13\r\n\r\n"
-            )
-            return sock.recv(64).startswith(b"HTTP/")
-    except OSError:
-        return False
-
-
-def _ensure_dexter_server() -> None:
-    """Start `dexter-server serve` on first use when nothing is listening.
-
-    Without this, every dexter_act call fails with a bare websocket
-    connection error after the machine reboots / the terminal that hosted the
-    server closes - and the agent falls back to guessing click coordinates.
-    A server started here is stopped by the idle watchdog after
-    DEXTER_IDLE_STOP seconds without use, freeing its VRAM.
-    """
-    global _dexter_last_use, _dexter_pid, _dexter_starting
-    _dexter_last_use = time.time()
-    _start_dexter_watchdog()
-    if _dexter_port_open():
-        _adopt_owned_server()
-        return
-    if not DEXTER_AUTOSTART:
-        raise ToolError(
-            f"Dexter-1 server is not listening on {DEXTER_HOST}:{DEXTER_PORT} and "
-            "WINCONTROL_DEXTER_AUTOSTART=0; start it with `dexter-server serve` "
-            "(see README) and retry"
-        )
-    with _dexter_start_lock:
-        _dexter_starting = True
-        try:
-            if _dexter_port_open():
-                _adopt_owned_server()
-                return
-            if not os.path.exists(DEXTER_PYTHON):
-                raise ToolError(
-                    f"Dexter-1 venv python not found at {DEXTER_PYTHON}; set "
-                    "WINCONTROL_DEXTER_PYTHON (see README)"
-                )
-            exe = os.path.join(os.path.dirname(DEXTER_PYTHON), "dexter-server.exe")
-            if os.path.exists(exe):
-                argv = [exe, "serve"]
-            else:
-                argv = [
-                    DEXTER_PYTHON, "-c",
-                    "import sys; from dexter_server.server import main; "
-                    "sys.exit(main(['serve'] + sys.argv[1:]))",
-                ]
-            argv += ["--host", DEXTER_HOST, "--port", str(DEXTER_PORT), "--device", DEXTER_DEVICE]
-            flags = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0) | getattr(
-                subprocess, "DETACHED_PROCESS", 0
-            )
-            popen_env = os.environ.copy()
-            popen_env.setdefault("HF_HUB_DISABLE_TELEMETRY", "1")
-            model_cache = os.path.join(
-                os.path.expanduser("~"), ".cache", "huggingface", "hub",
-                "models--SteelmanLabs--Dexter-1-0.8B",
-            )
-            if os.path.isdir(model_cache):
-                popen_env.setdefault("HF_HUB_OFFLINE", "1")
-            with open(DEXTER_SERVER_LOG, "ab") as log:
-                proc = subprocess.Popen(
-                    argv,
-                    cwd=DEXTER_SERVER_DIR,
-                    stdin=subprocess.DEVNULL,
-                    stdout=log,
-                    stderr=subprocess.STDOUT,
-                    creationflags=flags,
-                    env=popen_env,
-                )
-            _dexter_pid = proc.pid
-            _write_pid_file(proc.pid)
-            deadline = time.time() + 90
-            while time.time() < deadline:
-                if _dexter_port_open():
-                    # Count idle time from readiness, not from before the ~55s load,
-                    # or the watchdog would stop the server mid-startup.
-                    _dexter_last_use = time.time()
-                    return
-                if proc.poll() is not None:
-                    _dexter_pid = None
-                    _write_pid_file(None)
-                    raise ToolError(
-                        f"Dexter-1 server exited with code {proc.returncode} before "
-                        f"listening; check {DEXTER_SERVER_LOG}"
-                    )
-                time.sleep(0.5)
-            _stop_owned_server(proc.pid)
-            _dexter_pid = None
-            _write_pid_file(None)
-            raise ToolError(
-                f"Dexter-1 server did not start listening on {DEXTER_HOST}:{DEXTER_PORT} "
-                f"within 90s; check {DEXTER_SERVER_LOG}"
-            )
-        finally:
-            _dexter_starting = False
 
 
 # ------------------------------------------------------------ input plumbing
@@ -538,83 +264,6 @@ def _is_elevated() -> bool:
 
 def _dpi_awareness() -> int:
     return process_awareness()
-
-
-def _print_window(hwnd: int) -> "Image.Image | None":
-    """Render a window's content off-screen; works while the window is occluded.
-
-    Returns None for minimized windows or when PrintWindow renders nothing
-    (some hardware-accelerated windows paint blank off-screen).
-    """
-    if user32.IsIconic(wintypes.HWND(hwnd)):
-        return None
-    r = RECT()
-    user32.GetWindowRect(hwnd, ctypes.byref(r))
-    w, h = r.right - r.left, r.bottom - r.top
-    if w <= 0 or h <= 0:
-        return None
-    screen_dc = user32.GetDC(None)
-    mem_dc = gdi32.CreateCompatibleDC(screen_dc)
-    bmi = BITMAPINFOHEADER()
-    bmi.biSize = ctypes.sizeof(BITMAPINFOHEADER)
-    bmi.biWidth = w
-    bmi.biHeight = -h  # negative = top-down rows
-    bmi.biPlanes = 1
-    bmi.biBitCount = 32
-    bmi.biCompression = 0  # BI_RGB
-    bits = ctypes.c_void_p()
-    dib = gdi32.CreateDIBSection(screen_dc, ctypes.byref(bmi), 0, ctypes.byref(bits), None, 0)
-    if not dib or not bits.value:
-        gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(None, screen_dc)
-        return None
-    old = gdi32.SelectObject(mem_dc, dib)
-    try:
-        if not user32.PrintWindow(wintypes.HWND(hwnd), mem_dc, PW_RENDERFULLCONTENT):
-            return None
-        raw = ctypes.string_at(bits.value, w * h * 4)
-        if raw.count(b"\x00") == len(raw):
-            return None  # rendered blank
-        return Image.frombuffer("RGBA", (w, h), raw, "raw", "BGRA", 0, 1).convert("RGB")
-    finally:
-        gdi32.SelectObject(mem_dc, old)
-        gdi32.DeleteObject(dib)
-        gdi32.DeleteDC(mem_dc)
-        user32.ReleaseDC(None, screen_dc)
-
-
-def _encode_image(
-    img: "Image.Image", max_side: int, fmt: str, quality: int
-) -> tuple[bytes, str]:
-    if img.mode != "RGB":
-        img = img.convert("RGB")
-    if max_side and max(img.size) > int(max_side):
-        img.thumbnail((int(max_side), int(max_side)))
-    buf = io.BytesIO()
-    if fmt == "jpeg":
-        img.save(buf, format="JPEG", quality=max(30, min(100, int(quality))))
-        return buf.getvalue(), "image/jpeg"
-    img.save(buf, format="PNG")
-    return buf.getvalue(), "image/png"
-
-
-def _audit(tool: str, payload: dict) -> None:
-    try:
-        line = (
-            json.dumps(
-                {
-                    "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                    "tool": tool,
-                    **payload,
-                },
-                ensure_ascii=False,
-            )
-            + "\n"
-        )
-        with _audit_lock, open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(line)
-    except OSError:
-        pass
 
 
 def safe(fn):
@@ -1225,7 +874,6 @@ def dexter_act(
 
     if not os.path.exists(DEXTER_PYTHON) or not os.path.exists(DEXTER_DRIVER):
         raise ToolError(f"Dexter-1 driver/venv not found under {DEXTER_SERVER_DIR}")
-    global _dexter_last_use
     _ensure_dexter_server()
     vx, vy, vw, vh = _virtual_rect()
     w, h = min(DEXTER_CAPTURE_W, vw), min(DEXTER_CAPTURE_H, vh)
@@ -1330,7 +978,7 @@ def dexter_act(
     finally:
         # The idle countdown starts when the last call FINISHES, so a long
         # gesture never counts against the 10 minutes.
-        _dexter_last_use = time.time()
+        _dexter_touch()
 
 
 def main() -> int:
