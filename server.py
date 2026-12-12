@@ -238,6 +238,7 @@ _VK = {
 }
 
 LOG_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "actions.log")
+_audit_lock = threading.Lock()
 
 # Dexter-1 closed-loop driver (bundled: dexter_driver.py next to this file).
 # Optional: set WINCONTROL_DEXTER_SERVER_DIR / WINCONTROL_DEXTER_DRIVER /
@@ -571,7 +572,10 @@ def _resolve_key(token: str) -> int:
     if len(t) == 1 and t.isalnum():
         return ord(t.upper())
     if t[0] == "f" and t[1:].isdigit():
-        return 0x6F + int(t[1:])  # F1=0x70 ... F12=0x7B
+        n = int(t[1:])
+        if 1 <= n <= 24:
+            return 0x6F + n  # F1=0x70 ... F24=0x87
+        raise ValueError(f"unknown function key: {token!r} (F1-F24)")
     raise ValueError(f"unknown key: {token!r}")
 
 
@@ -712,7 +716,7 @@ def _print_window(hwnd: int) -> "Image.Image | None":
         if not user32.PrintWindow(wintypes.HWND(hwnd), mem_dc, PW_RENDERFULLCONTENT):
             return None
         raw = ctypes.string_at(bits.value, w * h * 4)
-        if raw == b"\x00" * len(raw):
+        if raw.count(b"\x00") == len(raw):
             return None  # rendered blank
         return Image.frombuffer("RGBA", (w, h), raw, "raw", "BGRA", 0, 1).convert("RGB")
     finally:
@@ -739,18 +743,19 @@ def _encode_image(
 
 def _audit(tool: str, payload: dict) -> None:
     try:
-        with open(LOG_PATH, "a", encoding="utf-8") as f:
-            f.write(
-                json.dumps(
-                    {
-                        "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
-                        "tool": tool,
-                        **payload,
-                    },
-                    ensure_ascii=False,
-                )
-                + "\n"
+        line = (
+            json.dumps(
+                {
+                    "ts": datetime.now(timezone.utc).isoformat(timespec="milliseconds"),
+                    "tool": tool,
+                    **payload,
+                },
+                ensure_ascii=False,
             )
+            + "\n"
+        )
+        with _audit_lock, open(LOG_PATH, "a", encoding="utf-8") as f:
+            f.write(line)
     except OSError:
         pass
 
@@ -970,6 +975,10 @@ def bg_click(
         target = "client"
         client = (cx, cy)
     for i in range(2 if double else 1):
+        if i and not menu:
+            # Some apps only treat the second down as a double-click when the
+            # pointer position is refreshed between the two clicks.
+            user32.PostMessageW(wintypes.HWND(hwnd), WM_MOUSEMOVE, 0, lparam)
         user32.PostMessageW(wintypes.HWND(hwnd), down_msg, HTMENU if menu else _BUTTON_MK[button], lparam)
         user32.PostMessageW(wintypes.HWND(hwnd), up_msg, 0, lparam)
         if i == 0 and double:
@@ -1413,7 +1422,8 @@ def dexter_act(
         )
 
     os.makedirs(DEXTER_RUNS, exist_ok=True)
-    prefix = os.path.join(DEXTER_RUNS, time.strftime("run_%Y%m%d_%H%M%S"))
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    prefix = os.path.join(DEXTER_RUNS, f"run_{stamp}")
     argv = [
         DEXTER_PYTHON, DEXTER_DRIVER,
         "--instruction", instruction,
@@ -1477,6 +1487,7 @@ def main() -> int:
     # Point fd 2 at a log file before serving: SDK logs (and any stray stderr
     # write) then land in server_stderr.log instead of the parent's stderr
     # pipe, so a full pipe buffer can never stall the event loop.
+    err_log = None
     try:
         err_log = open(
             os.path.join(os.path.dirname(os.path.abspath(__file__)), "server_stderr.log"),
@@ -1486,7 +1497,11 @@ def main() -> int:
         os.dup2(err_log.fileno(), 2)
     except OSError:
         pass
-    server.run(transport="stdio")
+    try:
+        server.run(transport="stdio")
+    finally:
+        if err_log is not None:
+            err_log.close()
     return 0
 
 
