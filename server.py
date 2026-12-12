@@ -1326,6 +1326,7 @@ def dexter_act(
     type_after / press_enter type text after the click.
     """
     area = (x, y, width, height)
+    max_seconds = max(5.0, min(float(max_seconds), 120.0))
     if window and any(v is not None for v in area):
         raise ValueError("pass either window= or x/y/width/height, not both")
     if not window and any(v is not None for v in area) and not all(v is not None for v in area):
@@ -1396,6 +1397,9 @@ def dexter_act(
     if press_enter:
         argv.append("--press-enter")
     try:
+        # The driver's warmup waits up to 180s on the websocket; leave room for
+        # that plus the gesture loop, or the parent kills a healthy run.
+        subprocess_timeout = max(max_seconds + 240, 300)
         try:
             proc = subprocess.run(
                 argv,
@@ -1404,10 +1408,10 @@ def dexter_act(
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=max_seconds + 120,
+                timeout=subprocess_timeout,
             )
         except subprocess.TimeoutExpired:
-            raise ToolError(f"Dexter-1 did not finish within {max_seconds + 120}s")
+            raise ToolError(f"Dexter-1 did not finish within {subprocess_timeout}s")
         result = None
         for line in (proc.stdout or "").splitlines():
             if line.startswith("RESULT_JSON "):
