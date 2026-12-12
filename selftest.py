@@ -15,6 +15,7 @@ import os
 import subprocess
 import sys
 import threading
+from collections import deque
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 SERVER = os.path.join(HERE, "server.py")
@@ -29,7 +30,8 @@ def main() -> int:
     )
 
     # Drain stderr in the background so a chatty server can never stall on it.
-    err_chunks: list[bytes] = []
+    # Keep only the tail: a long-running server must not grow this list forever.
+    err_chunks: deque[bytes] = deque(maxlen=64)
 
     def drain():
         while True:

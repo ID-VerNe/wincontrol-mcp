@@ -225,9 +225,16 @@ def fit_window(hwnd: int, x: int, y: int, w: int, h: int) -> None:
     focus_window(hwnd)
 
 
-def drop_topmost(hwnd: int) -> None:
+def is_topmost(hwnd: int) -> bool:
+    GWL_EXSTYLE = -20
+    WS_EX_TOPMOST = 0x00000008
+    style = user32.GetWindowLongW(wintypes.HWND(hwnd), GWL_EXSTYLE)
+    return bool(style & WS_EX_TOPMOST)
+
+
+def drop_topmost(hwnd: int, was_topmost: bool = False) -> None:
     user32.SetWindowPos(
-        wintypes.HWND(hwnd), wintypes.HWND(HWND_NOTOPMOST),
+        wintypes.HWND(hwnd), wintypes.HWND(HWND_TOPMOST if was_topmost else HWND_NOTOPMOST),
         0, 0, 0, 0, 0x0001 | 0x0002,
     )
 
@@ -372,11 +379,13 @@ def main() -> int:
     wanted = thin.Rect(capture_x, capture_y, ww, wh)
 
     hwnd = None
+    was_topmost = False
     if args.fit_title:
         hwnd = find_window(args.fit_title)
         if hwnd is None:
             print(f"RESULT_JSON {json.dumps({'error': f'window not found: {args.fit_title}'})}")
             return 4
+        was_topmost = is_topmost(hwnd)
         fit_window(hwnd, 0, 0, wanted.w, wanted.h)
         time.sleep(0.5)
     elif args.focus_title:
@@ -388,6 +397,9 @@ def main() -> int:
         time.sleep(0.3)
 
     if args.click_x is not None and args.click_y is not None:
+        if not (vx <= args.click_x < vx + vw and vy <= args.click_y < vy + vh):
+            print(f"RESULT_JSON {json.dumps({'error': f'click point ({args.click_x}, {args.click_y}) is outside the virtual desktop'})}")
+            return 4
         shot_before = f"{args.out}_before.png" if args.out else None
         shot_after = f"{args.out}_after.png" if args.out else None
         _, pre_image = grab_jpeg(wanted)
@@ -552,7 +564,7 @@ def main() -> int:
         except Exception:
             pass
         if hwnd is not None:
-            drop_topmost(hwnd)
+            drop_topmost(hwnd, was_topmost)
 
 
 if __name__ == "__main__":
