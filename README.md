@@ -19,6 +19,17 @@
 - 直接跑：`python server.py`（stdio MCP）；或注册进 OpenCode（见下节）
 - 自检：`python selftest.py`（只调只读工具，不注入任何输入）
 
+## 模块结构
+
+- `server.py` — MCP 工具定义与 Win32 窗口/消息辅助
+- `win32_common.py` — 两个入口共享的结构体、常量、DPI、窗口查找与输入注入
+- `dexter_service.py` — Dexter 服务的按需启动、pid 接管、10 分钟空闲停服
+- `dexter_driver.py` — Dexter 闭环驱动（在 dexter/server 的 venv 里运行）
+- `capture.py` — PrintWindow 离屏渲染与 PNG/JPEG 编码
+- `audit.py` — `actions.log` JSON-lines 审计
+- `wincontrol_cli.py` — 无 MCP 宿主的命令行入口
+- `selftest.py` — stdio 自检（只读工具）
+
 ## 命令行用法（给不能注册 MCP 的 agent）
 
 MCP 只是 stdio 传输层，所有能力都能用 `wincontrol_cli.py` 直接调（同一个
@@ -52,7 +63,7 @@ python wincontrol_cli.py focus "Notepad" --maximize
 | `move` | 移动光标到 (x, y) |
 | `scroll` | 滚轮，`amount` 正上负下（格数） |
 | `drag` | 左键按住 (x1,y1) 拖到 (x2,y2) 释放 |
-| `type_text` | Unicode 输入文本（中文可用），输入到当前焦点控件 |
+| `type_text` | Unicode 输入文本（中文、emoji、生僻字；按 UTF-16 代理对发送），输入到当前焦点控件 |
 | `press_key` | 按键/组合键：`enter`、`ctrl+c`、`alt+tab`、`win+r`、`esc`、`f5`… |
 | `window_list` | 可见窗口：标题、pid、矩形、是否前台 |
 | `focus_window` | 按标题子串切窗口到前台，可选 restore/maximize |
@@ -83,6 +94,9 @@ python wincontrol_cli.py focus "Notepad" --maximize
 5. 性能：单次推理 ~600–980ms（RTX 4060 Laptop），一次手势端到端 ~2–7s（含截屏、
    稳定等待、前后截图）。比 agent 自己看图快不了太多，但**不需要 agent 算坐标**。
 6. 每次调用在 `actions.log` 留审计行，前后截图存在 `dexter_runs/run_*/`。
+7. **参数约束**：`window` 与 `x/y/width/height` 二选一；区域四个值必须成组
+   出现，只给一部分会直接报错。`max_seconds` 限制在 5–120 秒；`type_after`
+   为空时 `press_enter` 仍可单独按回车。
 
 ## 坐标系
 
