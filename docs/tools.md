@@ -182,10 +182,13 @@ background(action, title?, hwnd?, x?, y?, button="left",
 ### system_info
 
 ```text
-system_info()
+system_info(action="info")
+system_info(action="relaunch_elevated")
 ```
 
-返回虚拟桌面、monitors（rect/work_area/dpi/scale/primary/index）、DPI awareness、提权状态和当前光标。`elevated=false` 时无法向管理员窗口注入输入（UIPI）。
+`info` 返回虚拟桌面、monitors（rect/work_area/dpi/scale/primary/index）、DPI awareness、`elevated`、`integrity`（`{rid, name}`）和当前光标。`relaunch_elevated` 用 `ShellExecuteW(..., "runas", ...)` 按原解释器参数重启一个管理员进程，返回 UAC 的 `return_code`、`launched` 和完整命令；已提权时直接返回 `already_elevated`。UAC 子进程不会继承当前 MCP stdio，需让宿主以管理员身份重启。`WINCONTROL_DRY_RUN=1` 时只返回 `command`，不弹 UAC。
+
+UIPI 检查覆盖会向目标窗口注入的动作：`type_text`、`keys`、`ui click`、`background`、`dexter_act`，以及没有指定目标时当前前台窗口。目标完整性高于服务进程时，在聚焦、恢复最小化或注入之前抛错，错误里带目标 `hwnd/pid/rid` 与提权建议。
 
 ## 错误语义
 

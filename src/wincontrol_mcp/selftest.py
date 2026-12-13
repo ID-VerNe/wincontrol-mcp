@@ -113,8 +113,8 @@ def main() -> int:
               "params": {"name": "system_info", "arguments": {}}})
         resp = recv()
         info_text = resp["result"]["content"][0]["text"]
-        if '"dry_run"' not in info_text:
-            raise RuntimeError("system_info did not expose the dry_run flag")
+        if '"dry_run"' not in info_text or '"integrity"' not in info_text:
+            raise RuntimeError("system_info did not expose dry_run/integrity")
         print(f"server alive after error: {info_text}")
 
         print("selftest passed")

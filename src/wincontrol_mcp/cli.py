@@ -84,7 +84,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="wincontrol", description="wincontrol_mcp CLI")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sub.add_parser("info", help="screen layout, DPI, elevation, cursor")
+    info = sub.add_parser("info", help="screen layout, DPI, elevation, integrity, cursor")
+    info.add_argument("--relaunch", action="store_true",
+                      help="ask UAC to relaunch this command elevated")
     sub.add_parser("windows", help="visible windows: title, pid, rect, foreground")
     sub.add_parser("cursor", help="current cursor position")
 
@@ -153,7 +155,7 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     try:
         if args.cmd == "info":
-            print(server.system_info())
+            print(server.system_info("relaunch_elevated" if args.relaunch else "info"))
         elif args.cmd == "windows":
             print(server.window_list())
         elif args.cmd == "cursor":

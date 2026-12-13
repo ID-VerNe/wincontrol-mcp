@@ -24,8 +24,11 @@ never skews coordinates. Every mutating action is appended to actions.log
 under the runtime data directory as a JSON line (audit trail).
 
 Elevation boundary: Windows UIPI blocks input injection into higher-integrity
-windows (e.g. elevated Task Manager, UAC dialogs, admin apps). This server can
-control those only when it itself runs elevated (system_info reports this).
+windows (e.g. elevated Task Manager, UAC dialogs, admin apps). Every targeted
+injection checks the target's token integrity level first and fails with a
+clear error instead of silently sending input nowhere. system_info reports the
+server's integrity; system_info(action="relaunch_elevated") opens a UAC prompt
+for an elevated relaunch.
 
 Optional Dexter-1 grounding (dexter_act) needs the Dexter VLA server plus a
 driver script; point WINCONTROL_DEXTER_SERVER_DIR / WINCONTROL_DEXTER_DRIVER /
@@ -86,7 +89,13 @@ from wincontrol_mcp.win32.input import (
     type_text as input_type_text,
     wheel_at,
 )
-from wincontrol_mcp.win32.process import is_elevated, process_image_path, terminate_process
+from wincontrol_mcp.win32.process import (
+    current_integrity,
+    is_elevated,
+    process_image_path,
+    process_integrity,
+    terminate_process,
+)
 from wincontrol_mcp.wait import poll_until
 from wincontrol_mcp.win32.structures import (
     INPUT,
@@ -96,6 +105,7 @@ from wincontrol_mcp.win32.structures import (
     MOUSEEVENTF_MIDDLEUP,
     MOUSEEVENTF_RIGHTDOWN,
     MOUSEEVENTF_RIGHTUP,
+    shell32,
     user32,
 )
 from wincontrol_mcp.win32.window import (
@@ -246,6 +256,30 @@ def _foreground_info() -> tuple[int, str]:
     return wid, (window_title(wid) if wid else "")
 
 
+def _ensure_injectable(wid: int | None, context: str = "target window") -> None:
+    """Fail before focus/input when UIPI would silently block this window.
+
+    Windows blocks a lower-integrity process from injecting into a higher one.
+    The target is left untouched (no restore, no focus) so the caller gets a
+    deterministic error instead of keys landing somewhere else.
+    """
+    if not wid:
+        return
+    pid = window_pid(wid)
+    target = process_integrity(pid)
+    current = current_integrity()
+    if not target or not current:
+        return
+    if int(target["rid"]) > int(current["rid"]):
+        raise ToolError(
+            f"{context} (hwnd={wid}, pid={pid}) has {target['name']} integrity "
+            f"(0x{target['rid']:x}), higher than this server's {current['name']} "
+            f"integrity (0x{current['rid']:x}); Windows UIPI blocks input. "
+            "Restart the server elevated with system_info(action=\"relaunch_elevated\") "
+            "or run wincontrol from an elevated terminal."
+        )
+
+
 def _input_target(hwnd: int | None, title: str, focus: bool, dry_run: bool = False) -> dict:
     """Resolve an optional input target and report where the keys will land.
 
@@ -258,6 +292,7 @@ def _input_target(hwnd: int | None, title: str, focus: bool, dry_run: bool = Fal
     target_title = ""
     if hwnd is not None or (title or "").strip():
         target, target_title = _resolve_window(hwnd, title)
+        _ensure_injectable(target)
         if focus and not dry_run:
             if is_minimized(target):
                 show_window(target, restore=True)
@@ -272,6 +307,8 @@ def _input_target(hwnd: int | None, title: str, focus: bool, dry_run: bool = Fal
                     )
             time.sleep(0.1)
     fg, fg_title = _foreground_info()
+    if target is None:
+        _ensure_injectable(fg, context="foreground window")
     ctx = {
         "target_hwnd": target,
         "target_title": target_title or None,
@@ -563,6 +600,7 @@ def bg_click(
     wid, wtitle = _resolve_window(hwnd, title)
     if button not in _BUTTON_FLAGS:
         raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    _ensure_injectable(wid)
     if _dry_run_enabled():
         return _dry_run_result(
             "bg_click", title=wtitle, hwnd=wid, screen=[x, y],
@@ -595,6 +633,7 @@ def bg_menu(title: str, path: str, hwnd: int | None = None) -> str:
     wid, wtitle = _resolve_window(hwnd, title)
     if not path.strip():
         raise ValueError("path is empty")
+    _ensure_injectable(wid)
     if _dry_run_enabled():
         return _dry_run_result("bg_menu", title=wtitle, hwnd=wid, path=path)
     matched = background_mod.menu_command(wid, path)
@@ -616,6 +655,7 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
     x, y are physical desktop coordinates; default to the window's center.
     """
     wid, wtitle = _resolve_window(hwnd, title)
+    _ensure_injectable(wid)
     if _dry_run_enabled():
         return _dry_run_result("bg_scroll", title=wtitle, hwnd=wid,
                                screen=[x, y] if x is not None and y is not None else None,
@@ -1252,6 +1292,7 @@ def click_element(
     wid, wtitle = _resolve_window(hwnd, title)
     if button not in _BUTTON_FLAGS:
         raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    _ensure_injectable(wid)
     dry = _dry_run_enabled()
     if dry:
         found = uia_mod.find(wid, name, role=role, timeout=timeout)
@@ -1681,15 +1722,81 @@ def cursor_pos() -> str:
     return f"cursor at ({cx}, {cy})"
 
 
+def _elevated_args() -> list[str]:
+    """Original interpreter arguments, so UAC relaunch keeps the same mode."""
+    orig = list(getattr(sys, "orig_argv", []) or [])
+    if len(orig) > 1:
+        args = orig[1:]
+        # `python -` / `python -c ...` cannot be replayed as a server command;
+        # use the module form instead of preserving stdin/code.
+        if args == ["-"] or (args and args[0] == "-c"):
+            spec = getattr(__spec__, "name", "") or "wincontrol_mcp.server"
+            return ["-m", spec]
+        return args
+    if sys.argv and sys.argv[0].lower().endswith(".py"):
+        return [sys.argv[0]]
+    spec = getattr(__spec__, "name", "") or "wincontrol_mcp.server"
+    return ["-m", spec]
+
+
+def relaunch_elevated() -> str:
+    """Ask UAC to start this same Python command elevated.
+
+    The new process is intentionally separate: Windows cannot attach an
+    already-running MCP stdio session to a fresh elevated process, so the host
+    must be restarted as administrator (or use the returned command in an
+    elevated terminal). The original interpreter arguments are preserved.
+    """
+    args = _elevated_args()
+    command = subprocess.list2cmdline([sys.executable, *args])
+    if _dry_run_enabled():
+        return _dry_run_result("relaunch_elevated", command=command,
+                               already_elevated=is_elevated())
+    if is_elevated():
+        return json.dumps(
+            {"ok": True, "already_elevated": True, "launched": False,
+             "command": command,
+             "note": "this server already runs elevated; no UAC prompt was shown"},
+            ensure_ascii=False,
+        )
+    params = subprocess.list2cmdline(args)
+    rc = int(shell32.ShellExecuteW(None, "runas", sys.executable, params,
+                                   os.getcwd(), 1) or 0)
+    launched = rc > 32
+    _audit("relaunch_elevated", {"command": command, "return_code": rc,
+                                 "launched": launched})
+    result = {
+        "ok": launched,
+        "launched": launched,
+        "already_elevated": False,
+        "return_code": rc,
+        "command": command,
+        "note": (
+            "UAC prompt opened for a separate elevated process. The current MCP "
+            "stdio session stays at its old integrity; restart the MCP host as "
+            "administrator to give that session UIPI access."
+            if launched else
+            "UAC was cancelled or the process could not start; nothing changed. "
+            "Run the command from an elevated terminal if needed."
+        ),
+    }
+    return json.dumps(result, ensure_ascii=False)
+
+
 @server.tool()
 @safe
-def system_info() -> str:
-    """Screen layout, monitor DPI scales, DPI awareness, elevation state and
-    cursor position. All rectangles are physical pixels.
+def system_info(action: str = "info") -> str:
+    """Screen layout, monitors/DPI, elevation, integrity and cursor.
 
-    elevation=false means this server process is NOT elevated, so it cannot
-    inject input into admin/high-integrity windows (UIPI).
+    action="info" (default): desktop geometry and process state.
+    action="relaunch_elevated": ask UAC to relaunch this command elevated,
+    preserving the original interpreter arguments.
     """
+    action = (action or "info").strip().lower()
+    if action in ("relaunch", "relaunch_elevated"):
+        return relaunch_elevated()
+    if action != "info":
+        raise ValueError("action must be info or relaunch_elevated")
     vx, vy, vw, vh = virtual_screen()
     cx, cy = input_cursor_pos()
     return json.dumps(
@@ -1700,6 +1807,7 @@ def system_info() -> str:
             "cursor": [cx, cy],
             "dpi_awareness": process_awareness(),
             "elevated": is_elevated(),
+            "integrity": current_integrity(),
             "dry_run": _dry_run_enabled(),
         },
         indent=2,
@@ -2061,6 +2169,7 @@ def dexter_act(
     target_hwnd = None
     if window or hwnd is not None:
         target_hwnd, _target_title = _resolve_window(hwnd, window)
+        _ensure_injectable(target_hwnd)
 
     if _dry_run_enabled():
         _audit(

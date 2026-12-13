@@ -8,12 +8,16 @@ import inspect
 import pytest
 
 from wincontrol_mcp import server
+from wincontrol_mcp.win32.process import can_inject, current_integrity, process_integrity
 
 
 def _two_windows():
-    rows = [r for r in server.list_windows() if r["hwnd"]]
+    rows = [
+        r for r in server.list_windows()
+        if r["hwnd"] and can_inject(process_integrity(r["pid"]), current_integrity()) is not False
+    ]
     if len(rows) < 2:
-        pytest.skip("need at least two visible windows")
+        pytest.skip("need at least two visible non-elevated windows")
     return rows[0], rows[1]
 
 

@@ -14,6 +14,8 @@ Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 
 
 ```powershell
 pip install "mcp>=2.2.0" pillow
+# 或使用 uv（按 uv.lock 复现依赖）
+uv sync
 
 # 命令行（无需注册 MCP）
 python -m wincontrol_mcp info
@@ -64,7 +66,7 @@ wincontrol_mcp/
 │   │   ├── capture.py       # PrintWindow 离屏渲染、PNG/JPEG 编码
 │   │   ├── background.py    # post 消息：background 的 click/menu/scroll
 │   │   ├── chrome.py        # Chromium tab 枚举/切换（UIA + 顶层窗口回退）
-│   │   └── process.py       # 提权查询、进程映像路径
+│   │   └── process.py       # 提权/完整性查询、进程映像路径
 │   └── dexter/
 │       ├── service.py       # 按需启动、pid 接管、空闲停服
 │       └── driver.py        # 闭环驱动（在 dexter venv 里独立运行）
@@ -95,7 +97,7 @@ wincontrol_mcp/
 | `type_text` | Unicode 文本输入（CJK/emoji 安全），`enter=True` 可回车 |
 | `clipboard` | `action="get|set"`：读写剪贴板 Unicode 文本 |
 | `background` | `action="click|menu|scroll"`：向窗口消息队列注入，不抢前台、不动物理光标 |
-| `system_info` | 虚拟桌面、monitors/DPI、提权状态和当前光标 |
+| `system_info` | 虚拟桌面、monitors/DPI、提权/完整性级别、光标；`action="relaunch_elevated"` 走 UAC 重启 |
 
 参数、返回值和实测边界见 [docs/tools.md](docs/tools.md)。
 
@@ -147,13 +149,14 @@ wincontrol_mcp/
 ```powershell
 python -m pytest -q tests                 # 单元/路由测试
 python -m wincontrol_mcp.selftest        # stdio 握手 + 只读工具 + 错误路径
-python -m wincontrol_mcp info            # 屏幕/DPI/提权
+python -m wincontrol_mcp info            # 屏幕/DPI/提权/完整性
+python -m wincontrol_mcp info --relaunch # 走 UAC 重启为管理员（独立进程）
 python wincontrol_cli.py dexter "Click the CLICK ME button." --window "<title>"
 ```
 
 ## 边界
 
-1. **UIPI**：普通权限进程无法向管理员/高完整性窗口注入输入；`system_info().elevated` 为 `false` 时即受此限制。
+1. **UIPI / 完整性级别**：普通权限进程（默认 `medium`）无法向管理员/高完整性窗口注入输入。`system_info()` 返回 `elevated` 与 `integrity`；目标进程级别更高时，`type_text`、`keys`、`ui click`、`background`、`dexter_act` 会在聚焦/注入前直接报错，不再静默失败。需要控制管理员窗口时，用 `system_info(action="relaunch_elevated")`（或 `python -m wincontrol_mcp info --relaunch`）走 UAC；新进程是独立控制台，**不会接管当前 MCP stdio**，要让 MCP 宿主以管理员身份重启。`WINCONTROL_DRY_RUN=1` 下只返回命令、不弹 UAC。
 2. **完全控制权**：等于把鼠标键盘交给 agent。所有变更动作写 `actions.log`，便于复查。
 3. **Dexter-1 只会鼠标**：不会键盘、不会规划、不会判断任务完成；规划与校验仍归 agent。
 4. **后台消息覆盖有限**：原生菜单用 `background(action="menu")`（WM_COMMAND）可靠；自绘控件、Chromium/Electron 基本无效。
