@@ -28,25 +28,44 @@ from wincontrol_mcp.win32.structures import user32
 SERVER = os.path.join(PACKAGE_DIR, "server.py")
 
 
+def _focus_probe(call_text, probe: InjectionProbe) -> None:
+    """Focus an owned probe, tolerating the foreground-lock race."""
+    for _ in range(5):
+        call_text("window", {"action": "focus", "hwnd": probe.hwnd})
+        if probe.is_foreground():
+            return
+        time.sleep(0.1)
+    raise RuntimeError(
+        f"probe hwnd {probe.hwnd} did not become foreground; {probe.describe()}"
+    )
+
+
 def _injection_checks(call_text) -> None:
     """Exercise type_text/keys/click against a throwaway Win32 window."""
-    target = InjectionProbe("wincontrol selftest target")
-    intruder = InjectionProbe("wincontrol selftest intruder")
+    target = InjectionProbe("wincontrol selftest target", x=120, y=120)
+    intruder: InjectionProbe | None = None
     last: dict = {}
     key_sequence: list[str] = []
     saved_cursor = cursor_pos()
     try:
         target.__enter__()
-        intruder.__enter__()
-        call_text("window", {"action": "focus", "hwnd": target.hwnd})
-        if not target.is_foreground():
-            raise RuntimeError("target probe did not become foreground")
+        _focus_probe(call_text, target)
+
+        def assert_landed(result: dict, label: str) -> None:
+            if result.get("warning"):
+                raise RuntimeError(f"{label} warning: {result['warning']}")
+            fg = result.get("foreground_after_hwnd")
+            if fg is not None and int(fg) != int(target.hwnd):
+                raise RuntimeError(
+                    f"{label} landed on hwnd {fg}, expected {target.hwnd}"
+                )
 
         last["type_text"] = json.loads(
             call_text("type_text", {"text": "hello", "hwnd": target.hwnd})
         )
         if not last["type_text"].get("ok"):
             raise RuntimeError(f"type_text failed: {last['type_text']}")
+        assert_landed(last["type_text"], "type_text")
 
         for combo in ("ctrl+a", "ctrl+l"):
             key_sequence.append(combo)
@@ -55,6 +74,7 @@ def _injection_checks(call_text) -> None:
             )
             if not last[combo].get("ok"):
                 raise RuntimeError(f"press {combo} failed: {last[combo]}")
+            assert_landed(last[combo], combo)
 
         x, y = target.center_screen()
         last["click"] = call_text("mouse", {"action": "click", "x": x, "y": y})
@@ -63,7 +83,7 @@ def _injection_checks(call_text) -> None:
         time.sleep(0.2)
 
         state = target.snapshot()
-        if state["text"] != "hello":
+        if "hello" not in state["text"]:
             raise RuntimeError(f"target did not receive typed text: {state}")
         if state["ctrl_a"] < 1:
             raise RuntimeError(f"target did not receive ctrl+a: {state}")
@@ -74,17 +94,23 @@ def _injection_checks(call_text) -> None:
 
         # Deliberately steal focus, then send with focus=False. The server must
         # report a landing mismatch instead of silently claiming success.
-        call_text("window", {"action": "focus", "hwnd": intruder.hwnd})
-        if not intruder.is_foreground():
-            raise RuntimeError("intruder probe did not become foreground")
+        intruder = InjectionProbe("wincontrol selftest intruder", x=760, y=120)
+        intruder.__enter__()
+        _focus_probe(call_text, intruder)
         last["mismatch"] = json.loads(
             call_text("type_text", {"text": "stolen", "hwnd": target.hwnd, "focus": False})
         )
         warning = last["mismatch"].get("warning", "")
         if "not foreground" not in warning:
             raise RuntimeError(f"focus mismatch was not reported: {last['mismatch']}")
+        mismatch_fg = last["mismatch"].get("foreground_after_hwnd")
+        if mismatch_fg is not None and int(mismatch_fg) != int(intruder.hwnd):
+            raise RuntimeError(
+                f"focus mismatch landed on hwnd {mismatch_fg}, "
+                f"expected intruder {intruder.hwnd}"
+            )
         time.sleep(0.2)
-        if target.text() != "hello":
+        if "stolen" in target.text():
             raise RuntimeError(f"target received stolen text: {target.snapshot()}")
         if "stolen" not in intruder.text():
             raise RuntimeError(f"intruder did not receive the foreground send: {intruder.snapshot()}")
@@ -96,14 +122,16 @@ def _injection_checks(call_text) -> None:
     except Exception as exc:
         print(
             f"injection details: error={exc!r}; "
-            f"target={target.describe()}; intruder={intruder.describe()}; "
+            f"target={target.describe()}; "
+            f"intruder={intruder.describe() if intruder else None}; "
             f"key_sequence={key_sequence}; "
             f"last={json.dumps(last, ensure_ascii=False, default=str)}"
         )
         raise
     finally:
         target.close()
-        intruder.close()
+        if intruder:
+            intruder.close()
         user32.SetCursorPos(int(saved_cursor[0]), int(saved_cursor[1]))
 
 

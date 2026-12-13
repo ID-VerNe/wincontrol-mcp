@@ -30,6 +30,7 @@ WM_ERASEBKGND = 0x0014
 
 WS_OVERLAPPEDWINDOW = 0x00CF0000
 WS_VISIBLE = 0x10000000
+WS_EX_TOPMOST = 0x00000008
 SW_SHOW = 5
 COLOR_WINDOW = 5
 VK_CONTROL = 0x11
@@ -125,8 +126,20 @@ kernel32.GetCurrentThreadId.restype = wintypes.DWORD
 class InjectionProbe:
     """A visible window that records injected text, keys and clicks."""
 
-    def __init__(self, title: str = "wincontrol selftest probe"):
+    def __init__(
+        self,
+        title: str = "wincontrol selftest probe",
+        *,
+        x: int = 120,
+        y: int = 120,
+        width: int = 520,
+        height: int = 240,
+    ):
         self.title = title
+        self._x = int(x)
+        self._y = int(y)
+        self._width = int(width)
+        self._height = int(height)
         self.hwnd: int | None = None
         self.thread_id: int | None = None
         self._lock = threading.Lock()
@@ -220,8 +233,10 @@ class InjectionProbe:
             return
         try:
             self.hwnd = int(user32.CreateWindowExW(
-                0, self._class_name, self.title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-                120, 120, 520, 240, None, None, self._instance, None,
+                WS_EX_TOPMOST,
+                self._class_name, self.title, WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                self._x, self._y, self._width, self._height,
+                None, None, self._instance, None,
             ) or 0)
             if not self.hwnd:
                 self._ready.set()
