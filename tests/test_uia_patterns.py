@@ -232,6 +232,14 @@ def test_set_value_writes_and_reads_back(install):
     assert calls == [("Value", "SetValue", "15")]
 
 
+def test_set_value_can_clear_a_field(install):
+    calls = []
+    install(FakeControl("Width", role="EditControl", value=_Value(calls, value="10")))
+    result = uia.act(1, "Width", "set_value", value="")
+    assert result["value"] == ""
+    assert calls == [("Value", "SetValue", "")]
+
+
 def test_set_value_refuses_read_only_control(install):
     calls = []
     install(FakeControl("Version", role="EditControl",

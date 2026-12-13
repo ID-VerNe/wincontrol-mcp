@@ -379,19 +379,6 @@ def find_in_roots(
     return result
 
 
-def find_controls_in_roots(
-    roots: list,
-    name: str,
-    role: str | None = None,
-    timeout: float = 0.0,
-    max_depth: int = 8,
-    max_nodes: int = 2000,
-) -> list[tuple[dict, object]]:
-    """Top matches as (info, control) pairs, so the caller can drive patterns."""
-    rows, _stats = _scan(roots, name, role, timeout, max_depth, max_nodes)
-    return _top(rows)
-
-
 def find(
     hwnd: int,
     name: str,
@@ -424,7 +411,7 @@ def _call(fn, *args) -> tuple[bool, str | None]:
     return bool(ok), None
 
 
-def _activate(ctrl, info: dict, order=_ACTIVATE_ORDER) -> dict:
+def _activate(ctrl, info: dict, order=_ACTIVATE_ORDER, action: str = "invoke") -> dict:
     """Run the first working activation pattern: a click without a mouse."""
     failures = []
     for label, getter, method in order:
@@ -446,7 +433,7 @@ def _activate(ctrl, info: dict, order=_ACTIVATE_ORDER) -> dict:
             f"pattern activation failed on {info.get('name')!r}: " + "; ".join(failures)
         )
     needed = tuple(label for label, _getter, _method in order)
-    raise RuntimeError(_unsupported(info, "invoke", needed))
+    raise RuntimeError(_unsupported(info, action, needed))
 
 
 def _expand_state(pat) -> int | None:
@@ -529,7 +516,7 @@ def act(
     name: str,
     action: str,
     role: str | None = None,
-    value: str = "",
+    value: str | None = None,
     timeout: float = 0.0,
     max_depth: int = 8,
     max_nodes: int = 2000,
@@ -540,11 +527,14 @@ def act(
     ``action`` is one of click/invoke/expand/collapse/select/set_value.
     ``click`` picks the first activation pattern that works (Invoke ->
     LegacyIAccessible -> SelectionItem), which is what makes a background
-    window usable while the user keeps typing.
+    window usable while the user keeps typing. ``set_value`` needs ``value``
+    (an empty string clears the field).
     """
     action = (action or "").strip().lower()
     if action not in ("click", "invoke", "expand", "collapse", "select", "set_value"):
         raise ValueError(f"unknown pattern action: {action!r}")
+    if action == "set_value" and value is None:
+        raise ValueError("value is required for set_value")
     rows, stats = _scan(
         _roots(hwnd, include_renderer), name, role, timeout, max_depth, max_nodes
     )
@@ -565,13 +555,13 @@ def act(
     info.pop("score", None)
     if action in ("click", "invoke"):
         order = _ACTIVATE_ORDER if action == "click" else _INVOKE_ORDER
-        result = _activate(ctrl, info, order)
+        result = _activate(ctrl, info, order, action)
     elif action in ("expand", "collapse"):
         result = _expand_collapse(ctrl, info, action)
     elif action == "select":
         result = _select(ctrl, info)
     else:
-        result = _set_value(ctrl, info, value)
+        result = _set_value(ctrl, info, "" if value is None else value)
     return {
         "hwnd": hwnd,
         "action": action,

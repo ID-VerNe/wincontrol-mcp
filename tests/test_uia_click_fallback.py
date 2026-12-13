@@ -145,6 +145,32 @@ def test_pattern_mode_rejects_non_primary_clicks():
     assert "primary action" in str(excinfo.value)
 
 
+def test_auto_refuses_right_click_on_a_background_window(monkeypatch):
+    """A pattern can only emulate a plain activation, so never fake a right click."""
+    monkeypatch.setattr(server, "focus_only", lambda wid: False)
+    monkeypatch.setattr(server, "click", lambda *a, **k: pytest.fail("must not click"))
+    monkeypatch.setattr(server.uia_mod, "act", lambda *a, **k: pytest.fail("must not activate"))
+
+    with pytest.raises(ToolError) as excinfo:
+        server.click_element(name="Submit", button="right")
+
+    assert "left click" in str(excinfo.value)
+
+
+def test_pattern_mode_restores_minimized_window_without_activating(monkeypatch):
+    shown = []
+    monkeypatch.setattr(server, "is_minimized", lambda wid: True)
+    monkeypatch.setattr(
+        server, "show_window",
+        lambda wid, restore=False, activate=True: shown.append((restore, activate)),
+    )
+    monkeypatch.setattr(server.uia_mod, "act", _pattern_reply)
+
+    server.click_element(name="Submit", mode="pattern")
+
+    assert shown == [(True, False)]
+
+
 def test_unknown_mode_is_rejected():
     with pytest.raises(ToolError) as excinfo:
         server.click_element(name="Submit", mode="warp")
@@ -234,3 +260,39 @@ def test_pattern_element_reports_via_and_audits(monkeypatch):
     assert payload["element"]["name"] == "Submit"
     assert audits[0][0] == "ui_pattern"
     assert audits[0][1]["via"] == "InvokePattern"
+
+
+def test_set_value_accepts_an_empty_string_to_clear_the_field(monkeypatch):
+    seen = {}
+
+    def fake_act(wid, name, action, **kwargs):
+        seen.update(kwargs)
+        return _pattern_reply(wid, name, action)
+
+    monkeypatch.setattr(server.uia_mod, "act", fake_act)
+
+    json.loads(server.ui("set_value", hwnd=42, name="Width", value=""))
+
+    assert seen["value"] == ""
+
+
+def test_set_value_without_a_value_is_rejected(monkeypatch):
+    monkeypatch.setattr(server.uia_mod, "act", lambda *a, **k: pytest.fail("must not act"))
+
+    with pytest.raises(ToolError) as excinfo:
+        server.ui("set_value", hwnd=42, name="Width")
+
+    assert 'value=""' in str(excinfo.value)
+
+
+def test_audit_masks_the_value_written_by_set_value(monkeypatch):
+    audits = []
+    monkeypatch.setattr(server, "_audit", lambda action, detail=None: audits.append((action, detail)))
+    monkeypatch.setattr(server.uia_mod, "act", _pattern_reply)
+
+    server.pattern_element(hwnd=42, name="Width", action="set_value", value="hunter2!")
+
+    detail = audits[0][1]
+    assert "value" not in detail
+    assert detail["len"] == 8
+    assert "hunter2!" not in json.dumps(detail)

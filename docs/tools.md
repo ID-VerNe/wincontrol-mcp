@@ -118,6 +118,11 @@ ui(action, hwnd?, title?, name?, role?, depth=3, text_only=True,
 
 `invoke` / `expand` / `collapse` / `select` / `set_value` 是**后台操作路径**：用户正在用机、窗口被判前台锁挡住时也能操作。返回值带 `via`（实际用到的 pattern）。控件不支持对应模式时直接报错，并列出它支持的 `patterns`。
 
+- 最小化窗口会先用 `SW_SHOWNOACTIVATE` 还原（不抢前台），因为最小化时没有屏幕 `bbox` 可搜。
+- `set_value` 的 `value` 可以是空串（清空输入框），不传才报错。
+- `click` 的 `mode="auto"` 在前台被锁时只能模拟主键单击；`button="right"` / `double=True` 在后台会直接报错，要右键/双击请先聚焦窗口再用 `mode="mouse"`。
+- `click` 的 `focus=False`：窗口已在前台 → 物理点击；不在前台 → 走模式操作（旧版本会按像素点下去，可能点到压在上面的别的窗口）。
+
 Chromium 页面内容需要 Chrome 以 `--force-renderer-accessibility` 启动。
 
 ## 鼠标

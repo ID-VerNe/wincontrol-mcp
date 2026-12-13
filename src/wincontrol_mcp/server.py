@@ -1374,16 +1374,17 @@ def click_element(
     _ensure_injectable(wid)
     if _dry_run_enabled():
         element = _element_or_raise(wid, wtitle, name, role, timeout)
+        planned = uia_mod.planned_via("click", element.get("patterns") or [])
         return _dry_run_result(
             "click_element", hwnd=wid, title=wtitle, name=element["name"],
             role=element["role"], bbox=element["bbox"], center=element["center"],
             button=button, double=double, focus_requested=focus, mode=mode,
             patterns=element.get("patterns") or [],
-            planned_via=uia_mod.planned_via("click", element.get("patterns") or []),
+            planned_via="mouse" if mode == "mouse" else planned,
         )
     if mode == "pattern":
         if is_minimized(wid):
-            show_window(wid, restore=True)
+            show_window(wid, restore=True, activate=False)
             time.sleep(0.25)
         return _pattern_click(wid, wtitle, name, role, timeout, fallback=False)
     if is_minimized(wid):
@@ -1402,6 +1403,13 @@ def click_element(
     elif not foreground:
         # A physical click would land on whatever window is on top, so the
         # background case goes through the pattern path instead.
+        if button != "left" or double:
+            raise ToolError(
+                f"{wtitle!r} (hwnd={wid}) is in the background and UIA patterns only "
+                f"emulate the primary left click, so button={button!r} "
+                f"double={double} cannot be delivered. Focus the window and retry "
+                "with mode='mouse', or use mode='pattern' for a plain activation."
+            )
         return _pattern_click(wid, wtitle, name, role, timeout, fallback=True)
     if not center:
         raise ToolError(f"element {name!r} has no clickable bounding box")
@@ -1424,7 +1432,7 @@ def pattern_element(
     role: str | None = None,
     title: str = "",
     action: str = "invoke",
-    value: str = "",
+    value: str | None = None,
     timeout: float = 0.0,
     max_depth: int = 8,
 ) -> str:
@@ -1436,13 +1444,17 @@ def pattern_element(
     ExpandCollapse / SelectionItem / Value calls reach the control's provider
     directly, so the window never has to come forward. Requires the control to
     expose the matching pattern; `ui(action="find")` reports them.
+
+    A minimized window is restored without activation first, because a
+    minimized window has no on-screen bbox to search.
     """
     wid, wtitle = _resolve_window(hwnd, title)
     action = (action or "invoke").strip().lower()
     if action not in _PATTERN_ACTIONS:
         raise ValueError(f"action must be one of {list(_PATTERN_ACTIONS)}, got {action!r}")
-    if action == "set_value" and value == "":
-        raise ValueError("value is required for set_value")
+    if action == "set_value" and value is None:
+        raise ValueError('value is required for set_value; pass value="" to clear the field')
+    text = "" if value is None else str(value)
     _ensure_injectable(wid)
     if _dry_run_enabled():
         element = _element_or_raise(wid, wtitle, name, role, timeout)
@@ -1456,20 +1468,20 @@ def pattern_element(
         return _dry_run_result(
             "ui_pattern", hwnd=wid, title=wtitle, pattern_action=action,
             name=element["name"], role=element["role"], via=planned,
-            value=value or None,
+            **_text_payload(text),
         )
     if is_minimized(wid):
-        show_window(wid, restore=True)
+        show_window(wid, restore=True, activate=False)
         time.sleep(0.25)
     result = uia_mod.act(
-        wid, name, action, role=role, value=value, timeout=timeout, max_depth=max_depth
+        wid, name, action, role=role, value=text, timeout=timeout, max_depth=max_depth
     )
-    _audit(
-        "ui_pattern",
-        {"hwnd": wid, "action": action, "name": result["element"]["name"],
-         "role": result["element"]["role"], "via": result["via"],
-         "noop": bool(result.get("noop"))},
-    )
+    detail = {"hwnd": wid, "action": action, "name": result["element"]["name"],
+              "role": result["element"]["role"], "via": result["via"],
+              "noop": bool(result.get("noop"))}
+    if action == "set_value":
+        detail.update(_text_payload(text))
+    _audit("ui_pattern", detail)
     return json.dumps({"ok": True, "title": wtitle, **result}, ensure_ascii=False)
 
 
@@ -2099,7 +2111,7 @@ def ui(
     double: bool = False,
     focus: bool = True,
     mode: str = "auto",
-    value: str = "",
+    value: str | None = None,
 ) -> str:
     """UI Automation: tree, find, click, or a pattern action on a background window.
 
@@ -2115,7 +2127,7 @@ def ui(
     actions invoke/expand/collapse/select/set_value: pure UIA patterns, no
       focus and no mouse - use these while the user is actively using the
       machine and the target window has to stay in the background.
-      set_value takes `value`.
+      set_value takes `value`; pass value="" to clear the field.
     max_nodes=0 uses 400 for tree and 2000 for find.
     """
     action = (action or "").strip().lower()
