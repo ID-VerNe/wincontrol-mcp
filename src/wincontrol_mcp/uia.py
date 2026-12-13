@@ -1,24 +1,64 @@
-"""Read-only UI Automation helpers for the MCP tools.
+"""UI Automation helpers for the MCP tools.
 
 UIA gives accessibility names, roles and physical-pixel bounding rectangles,
-which is far more stable than guessing coordinates from a screenshot. The
-module is imported lazily so the server still starts when the optional
-``uiautomation`` package is missing.
+which is far more stable than guessing coordinates from a screenshot. This
+module also drives the UIA *patterns* (Invoke, ExpandCollapse, SelectionItem,
+Value) so a background window can be operated without stealing the foreground:
+Windows refuses ``SetForegroundWindow`` while the user is typing or a
+foreground lock is active, but pattern calls reach the target provider
+directly and need no focus.
+
+``uiautomation`` is imported lazily so the server still starts without it; the
+first UIA call then fails with an install hint instead of a bare
+``ModuleNotFoundError``.
 """
 
 from __future__ import annotations
 
+import sys
 import time
 from collections import deque
 from difflib import SequenceMatcher
 
 MIN_SEARCH_SECONDS = 0.6
 MAX_NAME_CHARS = 200
+MIN_HIT_SCORE = 0.8
+
+# Getter name -> short label reported to the caller.
+PATTERN_GETTERS = (
+    ("Invoke", "GetInvokePattern"),
+    ("LegacyIAccessible", "GetLegacyIAccessiblePattern"),
+    ("ExpandCollapse", "GetExpandCollapsePattern"),
+    ("SelectionItem", "GetSelectionItemPattern"),
+    ("Selection", "GetSelectionPattern"),
+    ("Value", "GetValuePattern"),
+    ("Toggle", "GetTogglePattern"),
+    ("ScrollItem", "GetScrollItemPattern"),
+)
+
+# uiautomation.ExpandCollapseState
+STATE_COLLAPSED, STATE_EXPANDED, STATE_PARTIAL, STATE_LEAF = 0, 1, 2, 3
+_STATE_NAMES = {0: "collapsed", 1: "expanded", 2: "partially_expanded", 3: "leaf_node"}
+
+# Pattern preference when a click has to be emulated through UIA.
+_ACTIVATE_ORDER = (
+    ("InvokePattern", "GetInvokePattern", "Invoke"),
+    ("LegacyIAccessiblePattern", "GetLegacyIAccessiblePattern", "DoDefaultAction"),
+    ("SelectionItemPattern", "GetSelectionItemPattern", "Select"),
+)
+_INVOKE_ORDER = _ACTIVATE_ORDER[:2]
 
 
 def _auto():
-    import uiautomation as auto
-
+    try:
+        import uiautomation as auto
+    except ImportError as exc:
+        raise RuntimeError(
+            "UI Automation needs the 'uiautomation' package, which is missing for "
+            f"{sys.executable}. Install it into that interpreter:\n"
+            f'  "{sys.executable}" -m pip install "uiautomation>=2.0.29"\n'
+            "or start wincontrol from an environment where 'uv sync' has run."
+        ) from exc
     auto.SetGlobalSearchTimeout(2)
     return auto
 
@@ -57,6 +97,43 @@ def _children(ctrl) -> list:
         return list(ctrl.GetChildren())
     except Exception:
         return []
+
+
+def _pattern(ctrl, getter: str):
+    """The pattern object, or None when this control does not provide it."""
+    fn = getattr(ctrl, getter, None)
+    if fn is None:
+        return None
+    try:
+        return fn()
+    except Exception:
+        return None
+
+
+def patterns(ctrl) -> list[str]:
+    """Short names of the UIA patterns this control actually supports."""
+    return [label for label, getter in PATTERN_GETTERS if _pattern(ctrl, getter) is not None]
+
+
+def planned_via(action: str, supported: list[str] | tuple[str, ...]) -> str | None:
+    """Pattern a dry run would use for ``action``, without touching the element."""
+    names = set(supported or ())
+    if action in ("click", "invoke"):
+        order = ("Invoke", "LegacyIAccessible") + (("SelectionItem",) if action == "click" else ())
+        for label in order:
+            if label in names:
+                return label + "Pattern"
+        return None
+    simple = {
+        "expand": ("ExpandCollapse", "ExpandCollapsePattern"),
+        "collapse": ("ExpandCollapse", "ExpandCollapsePattern"),
+        "select": ("SelectionItem", "SelectionItemPattern"),
+        "set_value": ("Value", "ValuePattern"),
+    }
+    wanted = simple.get(action)
+    if not wanted:
+        return None
+    return wanted[1] if wanted[0] in names else None
 
 
 def element_info(ctrl, depth: int = 0) -> dict:
@@ -109,6 +186,15 @@ def renderer_root(hwnd: int):
 
 def _root(hwnd: int):
     return _auto().ControlFromHandle(hwnd)
+
+
+def _roots(hwnd: int, include_renderer: bool = True) -> list:
+    roots = [_root(hwnd)]
+    if include_renderer:
+        renderer = renderer_root(hwnd)
+        if renderer is not None:
+            roots.append(renderer[0])
+    return roots
 
 
 def tree(
@@ -191,40 +277,30 @@ def _score(info: dict, needle: str, role: str | None) -> float:
     return ratio * 0.7 if ratio >= 0.45 else 0.0
 
 
-def _dedup(rows: list[tuple[float, dict]]) -> list[dict]:
-    seen = set()
-    out = []
-    for score, info in rows:
-        key = (info["role"], _norm(info["name"]), tuple(info["bbox"] or ()))
-        if key in seen:
-            continue
-        seen.add(key)
-        row = dict(info)
-        row["score"] = round(score, 3)
-        out.append(row)
-    return out
-
-
-def find_in_roots(
+def _scan(
     roots: list,
     name: str,
     role: str | None = None,
     timeout: float = 0.0,
     max_depth: int = 8,
     max_nodes: int = 2000,
-) -> dict:
-    """Breadth-first search over the given UIA roots."""
+) -> tuple[list[tuple[float, object]], dict]:
+    """Breadth-first search keeping the live controls, best score first."""
     needle = _norm(name)
     if not needle:
         raise ValueError("name is empty")
     from wincontrol_mcp.win32.dpi import virtual_screen
 
     desktop = virtual_screen()
-    deadline = time.monotonic() + max(MIN_SEARCH_SECONDS, float(timeout))
+    budget = max(MIN_SEARCH_SECONDS, float(timeout))
+    deadline = time.monotonic() + budget
+    max_depth = max(0, int(max_depth))
+    max_nodes = max(1, int(max_nodes))
     queue = deque((root, 0) for root in roots)
-    matches: list[tuple[float, dict]] = []
+    rows: list[tuple[float, object]] = []
     scanned = 0
     truncated = False
+    started = time.monotonic()
     while queue:
         if time.monotonic() > deadline:
             truncated = True
@@ -241,23 +317,58 @@ def find_in_roots(
         if _is_visible(info, desktop):
             score = _score(info, needle, role)
             if score > 0:
-                matches.append((score, info))
+                rows.append((score, ctrl))
         if level < max_depth:
             for child in _children(ctrl):
                 queue.append((child, level + 1))
-    matches.sort(key=lambda item: item[0], reverse=True)
-    candidates = _dedup(matches)[:3]
-    elapsed = round(max(0.0, time.monotonic() - (deadline - max(MIN_SEARCH_SECONDS, float(timeout)))), 3)
-    # Fuzzy-only matches are candidates, not a hit: clicking a guess is worse
-    # than reporting the closest three names.
-    found = bool(candidates) and candidates[0]["score"] >= 0.8
-    result = {
-        "found": found,
-        "candidates": candidates,
+    rows.sort(key=lambda item: item[0], reverse=True)
+    stats = {
         "scanned": scanned,
         "truncated": truncated,
-        "elapsed_s": elapsed,
+        "elapsed_s": round(time.monotonic() - started, 3),
     }
+    return rows, stats
+
+
+def _top(
+    rows: list[tuple[float, object]],
+    limit: int = 3,
+    with_patterns: bool = True,
+) -> list[tuple[dict, object]]:
+    """Dedup identical elements and keep the best ``limit`` as (info, control)."""
+    seen = set()
+    out: list[tuple[dict, object]] = []
+    for score, ctrl in rows:
+        info = element_info(ctrl)
+        key = (info["role"], _norm(info["name"]), tuple(info["bbox"] or ()))
+        if key in seen:
+            continue
+        seen.add(key)
+        row = dict(info)
+        row["score"] = round(score, 3)
+        if with_patterns:
+            row["patterns"] = patterns(ctrl)
+        out.append((row, ctrl))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def find_in_roots(
+    roots: list,
+    name: str,
+    role: str | None = None,
+    timeout: float = 0.0,
+    max_depth: int = 8,
+    max_nodes: int = 2000,
+) -> dict:
+    """Breadth-first search over the given UIA roots."""
+    rows, stats = _scan(roots, name, role, timeout, max_depth, max_nodes)
+    candidates = [info for info, _ctrl in _top(rows)]
+    # Fuzzy-only matches are candidates, not a hit: clicking a guess is worse
+    # than reporting the closest three names.
+    found = bool(candidates) and candidates[0]["score"] >= MIN_HIT_SCORE
+    result = {"found": found, "candidates": candidates, **stats}
     if found:
         result["element"] = dict(candidates[0])
         result["element"].pop("score", None)
@@ -277,9 +388,185 @@ def find(
     max_nodes: int = 2000,
     include_renderer: bool = True,
 ) -> dict:
-    roots = [_root(hwnd)]
-    if include_renderer:
-        renderer = renderer_root(hwnd)
-        if renderer is not None:
-            roots.append(renderer[0])
-    return find_in_roots(roots, name, role, timeout, max_depth, max_nodes)
+    return find_in_roots(
+        _roots(hwnd, include_renderer), name, role, timeout, max_depth, max_nodes
+    )
+
+
+# ------------------------------------------------------------- pattern actions
+
+def _unsupported(info: dict, action: str, needed: tuple[str, ...]) -> str:
+    supported = ", ".join(info.get("patterns") or []) or "none"
+    return (
+        f"{info.get('name')!r} ({info.get('role')}) cannot {action}: "
+        f"needs {' or '.join(needed)}, supported patterns: {supported}"
+    )
+
+
+def _call(fn, *args) -> tuple[bool, str | None]:
+    try:
+        ok = fn(*args)
+    except Exception as exc:  # COM failures surface as comtypes.COMError
+        return False, f"{type(exc).__name__}: {exc}"
+    return bool(ok), None
+
+
+def _activate(ctrl, info: dict, order=_ACTIVATE_ORDER, action: str = "invoke") -> dict:
+    """Run the first working activation pattern: a click without a mouse."""
+    failures = []
+    for label, getter, method in order:
+        pat = _pattern(ctrl, getter)
+        if pat is None:
+            continue
+        ok, err = _call(getattr(pat, method))
+        if ok:
+            result = {"via": label, "ok": True}
+            if method == "Select":
+                try:
+                    result["selected"] = bool(pat.IsSelected)
+                except Exception:
+                    result["selected"] = None
+            return result
+        failures.append(f"{label}.{method}: {err or 'returned False'}")
+    if failures:
+        raise RuntimeError(
+            f"pattern activation failed on {info.get('name')!r}: " + "; ".join(failures)
+        )
+    needed = tuple(label for label, _getter, _method in order)
+    raise RuntimeError(_unsupported(info, action, needed))
+
+
+def _expand_state(pat) -> int | None:
+    try:
+        return int(pat.ExpandCollapseState)
+    except Exception:
+        return None
+
+
+def _expand_collapse(ctrl, info: dict, action: str) -> dict:
+    pat = _pattern(ctrl, "GetExpandCollapsePattern")
+    if pat is None:
+        raise RuntimeError(_unsupported(info, action, ("ExpandCollapsePattern",)))
+    wanted = STATE_EXPANDED if action == "expand" else STATE_COLLAPSED
+    state = _expand_state(pat)
+    state_name = _STATE_NAMES.get(state, str(state))
+    if state == wanted:
+        return {"via": "ExpandCollapsePattern", "noop": True, "state": state_name}
+    fn = pat.Expand if action == "expand" else pat.Collapse
+    ok, err = _call(fn)
+    if not ok:
+        raise RuntimeError(
+            f"ExpandCollapsePattern.{fn.__name__}() failed on {info.get('name')!r} "
+            f"(state was {state_name})" + (f": {err}" if err else "")
+        )
+    state = _expand_state(pat)
+    return {"via": "ExpandCollapsePattern", "state": _STATE_NAMES.get(state, str(state))}
+
+
+def _select(ctrl, info: dict) -> dict:
+    pat = _pattern(ctrl, "GetSelectionItemPattern")
+    if pat is None:
+        raise RuntimeError(_unsupported(info, "select", ("SelectionItemPattern",)))
+    try:
+        already = bool(pat.IsSelected)
+    except Exception:
+        already = False
+    if already:
+        return {"via": "SelectionItemPattern", "noop": True, "selected": True}
+    ok, err = _call(pat.Select)
+    if not ok:
+        raise RuntimeError(
+            f"SelectionItemPattern.Select() failed on {info.get('name')!r}"
+            + (f": {err}" if err else "")
+        )
+    try:
+        selected = bool(pat.IsSelected)
+    except Exception:
+        selected = None
+    return {"via": "SelectionItemPattern", "selected": selected}
+
+
+def _set_value(ctrl, info: dict, value: str) -> dict:
+    pat = _pattern(ctrl, "GetValuePattern")
+    if pat is None:
+        raise RuntimeError(_unsupported(info, "set_value", ("ValuePattern",)))
+    try:
+        readonly = bool(pat.IsReadOnly)
+    except Exception:
+        readonly = False
+    if readonly:
+        raise RuntimeError(
+            f"{info.get('name')!r} is read-only; ValuePattern.SetValue is refused by the app"
+        )
+    ok, err = _call(pat.SetValue, str(value))
+    if not ok:
+        raise RuntimeError(
+            f"ValuePattern.SetValue() failed on {info.get('name')!r}"
+            + (f": {err}" if err else "")
+        )
+    try:
+        readback = pat.Value
+    except Exception:
+        readback = None
+    return {"via": "ValuePattern", "value": readback}
+
+
+def act(
+    hwnd: int,
+    name: str,
+    action: str,
+    role: str | None = None,
+    value: str | None = None,
+    timeout: float = 0.0,
+    max_depth: int = 8,
+    max_nodes: int = 2000,
+    include_renderer: bool = True,
+) -> dict:
+    """Drive one element through UIA patterns; no focus, no mouse, no z-order change.
+
+    ``action`` is one of click/invoke/expand/collapse/select/set_value.
+    ``click`` picks the first activation pattern that works (Invoke ->
+    LegacyIAccessible -> SelectionItem), which is what makes a background
+    window usable while the user keeps typing. ``set_value`` needs ``value``
+    (an empty string clears the field).
+    """
+    action = (action or "").strip().lower()
+    if action not in ("click", "invoke", "expand", "collapse", "select", "set_value"):
+        raise ValueError(f"unknown pattern action: {action!r}")
+    if action == "set_value" and value is None:
+        raise ValueError("value is required for set_value")
+    rows, stats = _scan(
+        _roots(hwnd, include_renderer), name, role, timeout, max_depth, max_nodes
+    )
+    top = _top(rows, limit=1, with_patterns=False)
+    if not top or top[0][0]["score"] < MIN_HIT_SCORE:
+        cands = ", ".join(
+            f"{info['name']!r} ({info['role']}, score={info['score']})"
+            for info, _ctrl in _top(rows)[:3]
+        )
+        raise RuntimeError(
+            f"no visible element matching {name!r}"
+            + (f" with role {role!r}" if role else "")
+            + f" in hwnd {hwnd}"
+            + (f"; closest: {cands}" if cands else "")
+        )
+    info, ctrl = dict(top[0][0]), top[0][1]
+    info["patterns"] = patterns(ctrl)
+    info.pop("score", None)
+    if action in ("click", "invoke"):
+        order = _ACTIVATE_ORDER if action == "click" else _INVOKE_ORDER
+        result = _activate(ctrl, info, order, action)
+    elif action in ("expand", "collapse"):
+        result = _expand_collapse(ctrl, info, action)
+    elif action == "select":
+        result = _select(ctrl, info)
+    else:
+        result = _set_value(ctrl, info, "" if value is None else value)
+    return {
+        "hwnd": hwnd,
+        "action": action,
+        "element": info,
+        "patterns": info["patterns"],
+        "stats": stats,
+        **result,
+    }

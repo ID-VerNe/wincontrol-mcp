@@ -25,6 +25,8 @@ from wincontrol_mcp.win32.structures import (
     SW_MINIMIZE,
     SW_RESTORE,
     SW_SHOW,
+    SW_SHOWNA,
+    SW_SHOWNOACTIVATE,
     SW_SHOWNORMAL,
     VK_MENU,
     KEYEVENTF_KEYUP,
@@ -264,10 +266,20 @@ def focus_only(hwnd: int) -> bool:
     return bool(user32.SetForegroundWindow(wintypes.HWND(hwnd)))
 
 
-def show_window(hwnd: int, restore: bool = False, maximize: bool = False) -> None:
-    user32.ShowWindow(
-        wintypes.HWND(hwnd), SW_MAXIMIZE if maximize else (SW_RESTORE if restore else SW_SHOW)
-    )
+def show_window(
+    hwnd: int, restore: bool = False, maximize: bool = False, activate: bool = True
+) -> None:
+    """Show / restore / maximize a window, optionally without taking focus.
+
+    activate=False uses the SW_*NOACTIVATE family so a window driven through
+    UIA patterns can be laid out (a minimized window has no on-screen bbox)
+    without stealing the foreground from the user.
+    """
+    if activate:
+        flag = SW_MAXIMIZE if maximize else (SW_RESTORE if restore else SW_SHOW)
+    else:
+        flag = SW_SHOWNOACTIVATE if restore else SW_SHOWNA
+    user32.ShowWindow(wintypes.HWND(hwnd), flag)
 
 
 def set_window_state(hwnd: int, state: str) -> None:

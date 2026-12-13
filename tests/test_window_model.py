@@ -58,3 +58,18 @@ def test_scale_rect_matches_unaware_probe_values():
 
 def test_scale_rect_identity():
     assert scale_rect((10, 20, 30, 40), 1.0) == (10, 20, 30, 40)
+
+
+def test_show_window_without_activation_uses_the_noactivate_flag(monkeypatch):
+    """Restoring for a pattern action must not hand the foreground to the target."""
+    from wincontrol_mcp.win32 import structures, window as win32_window
+
+    calls = []
+    monkeypatch.setattr(
+        win32_window.user32, "ShowWindow", lambda hwnd, flag: calls.append(flag) or True
+    )
+
+    win32_window.show_window(1234, restore=True, activate=False)
+    win32_window.show_window(1234, restore=True)
+
+    assert calls == [structures.SW_SHOWNOACTIVATE, structures.SW_RESTORE]

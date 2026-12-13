@@ -416,9 +416,12 @@ server = MCPServer(
         "anything you identify visually, pass a short instruction and let the local "
         "model locate it; never estimate pixel coordinates from a screenshot. Use "
         "mouse only when you already have exact coordinates, and ui(action='click') "
-        "when an accessible name is available. screenshot inspects before/after. "
-        "window, keys, type_text, clipboard, wait and background cover targeted "
-        "actions; window(action='tabs') lists Chromium tabs. Coordinates are "
+        "when an accessible name is available. When the user is actively using the "
+        "machine and the target window must stay in the background, drive it with "
+        "ui(action='invoke'/'select'/'expand'/'collapse'/'set_value'): UIA patterns "
+        "need no focus, while clicks and dexter_act do. screenshot inspects "
+        "before/after. window, keys, type_text, clipboard, wait and background cover "
+        "targeted actions; window(action='tabs') lists Chromium tabs. Coordinates are "
         "virtual-desktop physical pixels. Elevated windows reject input unless this "
         "server is elevated; system_info reports that. Mutating actions go to actions.log."
     ),
@@ -1253,9 +1256,11 @@ def find_element(
     """Find a UIA element by accessible name, optionally filtered by role.
 
     Exact names win, then prefix/substring, then fuzzy similarity. Returns
-    `found`, `element` and the top-3 `candidates` with a `score`; a miss is
-    reported with candidates instead of silence. `timeout=0` still searches
-    for up to ~0.6s so a missing target fails inside the 1s budget.
+    `found`, `element` and the top-3 `candidates` with a `score`; each
+    candidate also lists the `patterns` its control exposes, which tells you
+    whether invoke/select/expand/set_value can drive it in the background.
+    A miss is reported with candidates instead of silence. `timeout=0` still
+    searches for up to ~0.6s so a missing target fails inside the 1s budget.
     """
     wid, wtitle = _resolve_window(hwnd, title)
     data = uia_mod.find(
@@ -1271,6 +1276,68 @@ def find_element(
     return json.dumps(data, ensure_ascii=False)
 
 
+_CLICK_MODES = ("auto", "mouse", "pattern")
+_PATTERN_ACTIONS = ("invoke", "expand", "collapse", "select", "set_value")
+
+
+def _element_or_raise(
+    wid: int, wtitle: str, name: str, role: str | None, timeout: float
+) -> dict:
+    """uia.find(), turning a miss into a ToolError that lists the closest names."""
+    found = uia_mod.find(wid, name, role=role, timeout=timeout)
+    if not found["found"]:
+        cands = ", ".join(
+            f"{c['name']!r} ({c['role']}, score={c['score']})" for c in found["candidates"]
+        )
+        raise ToolError(
+            f"no visible element matching {name!r} in {wtitle!r}"
+            + (f"; closest: {cands}" if cands else "")
+        )
+    return found["element"]
+
+
+def _is_foreground(wid: int, focus: bool) -> bool:
+    """Is the target in front - raising it first when focus was requested."""
+    if not focus:
+        return int(foreground_window()) == wid
+    if focus_only(wid):
+        return True
+    time.sleep(0.15)
+    return bool(focus_only(wid))
+
+
+def _pattern_click(
+    wid: int,
+    wtitle: str,
+    name: str,
+    role: str | None,
+    timeout: float,
+    fallback: bool,
+) -> str:
+    """Activate an element through UIA patterns: no foreground, no cursor."""
+    try:
+        result = uia_mod.act(wid, name, "click", role=role, timeout=timeout)
+    except Exception as exc:
+        raise ToolError(
+            f"could not click {name!r} in {wtitle!r}: the window stays in the background "
+            f"and no UIA activation pattern worked ({exc}). Use ui(action='find') to see "
+            "which patterns the control exposes, or dexter_act once the window is in front."
+        ) from exc
+    element = result["element"]
+    _audit(
+        "click_element",
+        {"hwnd": wid, "name": element["name"], "role": element["role"],
+         "via": result["via"], "patterns": result["patterns"]},
+    )
+    payload = {
+        "ok": True, "hwnd": wid, "title": wtitle, "via": result["via"],
+        "element": element, "patterns": result["patterns"],
+    }
+    if fallback:
+        payload["fallback"] = "pattern"
+    return json.dumps(payload, ensure_ascii=False)
+
+
 @safe
 def click_element(
     hwnd: int | None = None,
@@ -1281,71 +1348,143 @@ def click_element(
     double: bool = False,
     timeout: float = 0.0,
     focus: bool = True,
+    mode: str = "auto",
 ) -> str:
-    """Find a UIA element by name and click its bounding-box centre.
+    """Find a UIA element by name and activate it.
 
-    The physical mouse is used (not the Invoke pattern), so custom controls
-    work too. The window is brought forward first unless focus=False; an
-    unfocusable window fails before any click. A miss raises ToolError with
-    the top-3 candidates.
+    mode="auto" (default) clicks with the physical mouse when the window can
+    be brought forward, and otherwise falls back to a UIA pattern (Invoke ->
+    LegacyIAccessible -> SelectionItem) so a background window can still be
+    driven while the user keeps typing. mode="mouse" always uses the physical
+    mouse and fails when the window cannot be focused. mode="pattern" never
+    touches the cursor or the foreground. A miss raises ToolError with the
+    top-3 candidates.
     """
     wid, wtitle = _resolve_window(hwnd, title)
     if button not in _BUTTON_FLAGS:
         raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    mode = (mode or "auto").strip().lower()
+    if mode not in _CLICK_MODES:
+        raise ValueError(f"mode must be one of {list(_CLICK_MODES)}, got {mode!r}")
+    if mode == "pattern" and (button != "left" or double):
+        raise ValueError(
+            "mode='pattern' only emulates the primary action; "
+            "use mode='mouse' for right/middle click or double=True"
+        )
     _ensure_injectable(wid)
-    dry = _dry_run_enabled()
-    if dry:
-        found = uia_mod.find(wid, name, role=role, timeout=timeout)
-        if not found["found"]:
-            cands = ", ".join(
-                f"{c['name']!r} ({c['role']}, score={c['score']})" for c in found["candidates"]
-            )
-            raise ToolError(
-                f"no visible element matching {name!r} in {wtitle!r}"
-                + (f"; closest: {cands}" if cands else "")
-            )
-        element = found["element"]
-        center = element.get("center")
-        if not center:
-            raise ToolError(f"element {name!r} has no clickable bounding box")
+    if _dry_run_enabled():
+        element = _element_or_raise(wid, wtitle, name, role, timeout)
+        planned = uia_mod.planned_via("click", element.get("patterns") or [])
         return _dry_run_result(
             "click_element", hwnd=wid, title=wtitle, name=element["name"],
-            role=element["role"], bbox=element["bbox"], center=center,
-            button=button, double=double, focus_requested=focus,
+            role=element["role"], bbox=element["bbox"], center=element["center"],
+            button=button, double=double, focus_requested=focus, mode=mode,
+            patterns=element.get("patterns") or [],
+            planned_via="mouse" if mode == "mouse" else planned,
         )
+    if mode == "pattern":
+        if is_minimized(wid):
+            show_window(wid, restore=True, activate=False)
+            time.sleep(0.25)
+        return _pattern_click(wid, wtitle, name, role, timeout, fallback=False)
     if is_minimized(wid):
         show_window(wid, restore=True)
         time.sleep(0.25)
-    if focus and not focus_only(wid):
-        time.sleep(0.15)
-        if not focus_only(wid):
+    element = _element_or_raise(wid, wtitle, name, role, timeout)
+    center = element.get("center")
+    foreground = _is_foreground(wid, focus)
+    if mode == "mouse":
+        if focus and not foreground:
             raise ToolError(
                 f"could not focus {wtitle!r} (hwnd={wid}); refusing to click an element "
-                "in a background window"
+                "in a background window (mode='mouse'). Use mode='auto' or "
+                "mode='pattern' to act through UIA patterns without the foreground."
             )
-    found = uia_mod.find(wid, name, role=role, timeout=timeout)
-    if not found["found"]:
-        cands = ", ".join(
-            f"{c['name']!r} ({c['role']}, score={c['score']})" for c in found["candidates"]
-        )
-        raise ToolError(
-            f"no visible element matching {name!r} in {wtitle!r}"
-            + (f"; closest: {cands}" if cands else "")
-        )
-    element = found["element"]
-    center = element.get("center")
+    elif not foreground:
+        # A physical click would land on whatever window is on top, so the
+        # background case goes through the pattern path instead.
+        if button != "left" or double:
+            raise ToolError(
+                f"{wtitle!r} (hwnd={wid}) is in the background and UIA patterns only "
+                f"emulate the primary left click, so button={button!r} "
+                f"double={double} cannot be delivered. Focus the window and retry "
+                "with mode='mouse', or use mode='pattern' for a plain activation."
+            )
+        return _pattern_click(wid, wtitle, name, role, timeout, fallback=True)
     if not center:
         raise ToolError(f"element {name!r} has no clickable bounding box")
     click(center[0], center[1], button=button, double=double)
     _audit(
         "click_element",
         {"hwnd": wid, "name": element["name"], "role": element["role"],
-         "bbox": element["bbox"], "center": center},
+         "bbox": element["bbox"], "center": center, "via": "mouse"},
     )
     return json.dumps(
-        {"ok": True, "hwnd": wid, "title": wtitle, "element": element},
+        {"ok": True, "hwnd": wid, "title": wtitle, "via": "mouse", "element": element},
         ensure_ascii=False,
     )
+
+
+@safe
+def pattern_element(
+    hwnd: int | None = None,
+    name: str = "",
+    role: str | None = None,
+    title: str = "",
+    action: str = "invoke",
+    value: str | None = None,
+    timeout: float = 0.0,
+    max_depth: int = 8,
+) -> str:
+    """Act on one element through its UIA pattern: no focus, no mouse, no z-order change.
+
+    This is the path for a window that has to stay in the background because
+    the user is actively using the machine. Windows blocks SetForegroundWindow
+    while there is recent input, but Invoke / LegacyIAccessible /
+    ExpandCollapse / SelectionItem / Value calls reach the control's provider
+    directly, so the window never has to come forward. Requires the control to
+    expose the matching pattern; `ui(action="find")` reports them.
+
+    A minimized window is restored without activation first, because a
+    minimized window has no on-screen bbox to search.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    action = (action or "invoke").strip().lower()
+    if action not in _PATTERN_ACTIONS:
+        raise ValueError(f"action must be one of {list(_PATTERN_ACTIONS)}, got {action!r}")
+    if action == "set_value" and value is None:
+        raise ValueError('value is required for set_value; pass value="" to clear the field')
+    text = "" if value is None else str(value)
+    _ensure_injectable(wid)
+    if _dry_run_enabled():
+        element = _element_or_raise(wid, wtitle, name, role, timeout)
+        supported = element.get("patterns") or []
+        planned = uia_mod.planned_via(action, supported)
+        if not planned:
+            raise ToolError(
+                f"{element['name']!r} ({element['role']}) has no {action} pattern; "
+                f"supported: {', '.join(supported) or 'none'}"
+            )
+        detail = {
+            "hwnd": wid, "title": wtitle, "pattern_action": action,
+            "name": element["name"], "role": element["role"], "via": planned,
+        }
+        if action == "set_value":
+            detail.update(_text_payload(text))
+        return _dry_run_result("ui_pattern", **detail)
+    if is_minimized(wid):
+        show_window(wid, restore=True, activate=False)
+        time.sleep(0.25)
+    result = uia_mod.act(
+        wid, name, action, role=role, value=text, timeout=timeout, max_depth=max_depth
+    )
+    detail = {"hwnd": wid, "action": action, "name": result["element"]["name"],
+              "role": result["element"]["role"], "via": result["via"],
+              "noop": bool(result.get("noop"))}
+    if action == "set_value":
+        detail.update(_text_payload(text))
+    _audit("ui_pattern", detail)
+    return json.dumps({"ok": True, "title": wtitle, **result}, ensure_ascii=False)
 
 
 @safe
@@ -1973,11 +2112,24 @@ def ui(
     button: str = "left",
     double: bool = False,
     focus: bool = True,
+    mode: str = "auto",
+    value: str | None = None,
 ) -> str:
-    """UI Automation: tree, find element, or click element.
+    """UI Automation: tree, find, click, or a pattern action on a background window.
 
-    action tree: depth/text_only/max_nodes; find: name/role/max_depth/timeout;
-    click: name/role + physical click, focus=True first.
+    action tree: depth/text_only/max_nodes (default 400).
+    action find: name/role/max_depth/timeout; each candidate reports the UIA
+      `patterns` its control exposes.
+    action click: physical click when the window can be focused; when the
+      foreground is locked it falls back to Invoke/LegacyIAccessible/
+      SelectionItem, so a background window can still be operated.
+      mode="auto" (default) does that fallback, mode="mouse" keeps the old
+      physical-only path (fails when unfocusable), mode="pattern" never
+      touches the cursor or the foreground.
+    actions invoke/expand/collapse/select/set_value: pure UIA patterns, no
+      focus and no mouse - use these while the user is actively using the
+      machine and the target window has to stay in the background.
+      set_value takes `value`; pass value="" to clear the field.
     max_nodes=0 uses 400 for tree and 2000 for find.
     """
     action = (action or "").strip().lower()
@@ -1994,9 +2146,18 @@ def ui(
             )
         return click_element(
             hwnd=hwnd, name=name, role=role, title=title, button=button,
-            double=double, timeout=timeout, focus=focus,
+            double=double, timeout=timeout, focus=focus, mode=mode,
         )
-    raise ValueError("action must be tree, find or click")
+    if action in _PATTERN_ACTIONS:
+        if not name:
+            raise ValueError(f"name is required for {action}")
+        return pattern_element(
+            hwnd=hwnd, name=name, role=role, title=title, action=action,
+            value=value, timeout=timeout, max_depth=max_depth,
+        )
+    raise ValueError(
+        "action must be tree, find, click, invoke, expand, collapse, select or set_value"
+    )
 
 
 @server.tool()
@@ -2210,7 +2371,11 @@ def dexter_act(
             if not focus_only(wid):
                 raise ToolError(
                     f"could not bring {wtitle!r} to the foreground (SetForegroundWindow "
-                    "refused); click the window once or focus it manually, then retry"
+                    "refused - Windows blocks it while the user is typing or a foreground "
+                    "lock is active); dexter_act needs a visible foreground window. For a "
+                    "window that must stay in the background use ui(action=\"invoke\" | "
+                    "\"select\" | \"expand\" | \"collapse\"/\"set_value\"), which drives UIA "
+                    "patterns without focus."
                 )
         time.sleep(0.25)
         # A 1280x800 box on the window's top-left misses everything below
