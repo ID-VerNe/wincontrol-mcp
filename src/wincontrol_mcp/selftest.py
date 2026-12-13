@@ -1,7 +1,7 @@
 """Smoke-test the wincontrol MCP server over stdio.
 
 Spawns the server, does the MCP handshake, lists tools, and calls the read-only
-tools (system_info, cursor_pos, screenshot -> saved to the data directory).
+tools (system_info, window list, screenshot -> saved to the data directory).
 No mouse or keyboard events are injected, so it is safe to run anytime.
 
     python -m wincontrol_mcp.selftest
@@ -77,7 +77,7 @@ def main() -> int:
 
         for tool_id, name, args in [
             (3, "system_info", {}),
-            (4, "cursor_pos", {}),
+            (4, "window", {"action": "list"}),
             (5, "screenshot", {}),
         ]:
             send({"jsonrpc": "2.0", "id": tool_id, "method": "tools/call", "params": {"name": name, "arguments": args}})
@@ -98,7 +98,8 @@ def main() -> int:
         # (no mouse event is sent). The server must return an error result and
         # stay alive for subsequent calls.
         send({"jsonrpc": "2.0", "id": 6, "method": "tools/call",
-              "params": {"name": "click", "arguments": {"x": 999999, "y": 999999}}})
+              "params": {"name": "mouse",
+                         "arguments": {"action": "click", "x": 999999, "y": 999999}}})
         resp = recv()
         if "error" in resp:
             print(f"error path ok (jsonrpc error): {resp['error']}")
@@ -108,7 +109,8 @@ def main() -> int:
                 raise RuntimeError(f"expected an error result, got {result}")
             print(f"error path ok (isError): {result['content'][0]['text'][:100]}")
 
-        send({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "cursor_pos", "arguments": {}}})
+        send({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
+              "params": {"name": "system_info", "arguments": {}}})
         resp = recv()
         print(f"server alive after error: {resp['result']['content'][0]['text']}")
 

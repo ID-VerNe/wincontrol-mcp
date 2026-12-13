@@ -77,7 +77,7 @@
 |---|---|
 | 工具参数错误 | `ValueError` → `ToolError`，消息原样返回给 agent |
 | Win32 调用失败 | `OSError`/`ToolError`，包含 lastError 或实际状态 |
-| 窗口不存在 | 明确提示用 `window_list()` |
+| 窗口不存在 | 明确提示用 `window(action="list")` |
 | Dexter 未配置 | 指出缺失路径与对应环境变量 |
 | 服务启动失败 | 附带 `dexter_server.log` 路径 |
 | driver 无 `RESULT_JSON` | 返回码 + stderr/stdout 尾部 400 字符 |

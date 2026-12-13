@@ -2,20 +2,21 @@
 
 Lets an AI agent see the screen and drive mouse/keyboard directly:
 
-- screenshot          capture the virtual desktop (all monitors) or a region
-- window_image        background window capture (PrintWindow, occlusion-safe)
 - dexter_act          hand a short mouse instruction to the local Dexter-1
                       0.8B VLA model, which locates and clicks for you
-- click / move        click (left/right/middle, single/double) or move cursor
-- scroll / drag       wheel scrolling and left-button drag
+- screenshot          capture the desktop, a region, or a window via
+                      PrintWindow (source="window", occlusion-safe)
+- image_diff          pixel diff, changed ratio and union bbox
+- window              list/focus/rect/state/close/to_monitor
+- wait                open/closed/title polling
+- ui                  UIA tree/find/click
+- mouse               click/move/down/up/scroll/drag
+- keys                press/send/hold/release/repeat
 - type_text           Unicode text input (CJK-safe)
-- press_key           key combos: "ctrl+c", "alt+tab", "win+r", "enter", ...
-- bg_click / bg_menu / bg_scroll
-                      background input posted into a window's message queue
+- clipboard           get/set CF_UNICODETEXT
+- background          post click/menu/scroll into a window message queue
                       (physical cursor untouched, window not focused)
-- ui_tree / find_element / click_element
-                      UI Automation tree, lookup by accessible name, click
-- window_list / focus_window / set_window_rect / cursor_pos / system_info
+- system_info         virtual desktop, monitors/DPI, elevation, cursor
 
 Coordinate space: physical pixels of the virtual desktop (the space
 GetCursorPos reports). The process is per-monitor DPI aware, so DPI scaling
@@ -64,7 +65,7 @@ from wincontrol_mcp.dexter.service import (
     ensure_server as _ensure_dexter_server,
     touch as _dexter_touch,
 )
-from wincontrol_mcp.win32 import background
+from wincontrol_mcp.win32 import background as background_mod
 from wincontrol_mcp.win32 import clipboard as clipboard_mod
 from wincontrol_mcp.win32.capture import encode_image as _encode_image
 from wincontrol_mcp.win32.capture import print_window as _print_window
@@ -341,17 +342,11 @@ def safe(fn):
 server = MCPServer(
     name="wincontrol",
     instructions=(
-        "Control this Windows machine's mouse and keyboard. "
-        "RULE: to click anything you located visually, call dexter_act(instruction, "
-        "window=...) - the local Dexter-1 0.8B model finds the target and clicks it. "
-        "Do NOT compute pixel coordinates from screenshot(); that is guessing and misses. "
-        "click() is only for coordinates already returned by a tool (e.g. dexter_act output). "
-        "Typical loop: dexter_act -> screenshot to verify -> type_text/press_key as needed. "
-        "All coordinate arguments share the virtual-desktop physical-pixel space; "
-        "dexter_act works on every monitor, including negative coordinates. "
-        "Elevated (admin) windows reject injected input unless this server itself runs "
-        "elevated; system_info() reports that. "
-        "Every mutating action is logged to actions.log in the runtime data directory."
+        "Control this Windows machine. Use dexter_act for clicks you locate visually; "
+        "use screenshot to inspect before/after. window, ui, mouse, keys, type_text, "
+        "clipboard, wait and background cover targeted actions. Coordinates are "
+        "virtual-desktop physical pixels. Elevated windows reject input unless this "
+        "server is elevated; system_info reports that. Mutating actions go to actions.log."
     ),
 )
 
@@ -368,22 +363,30 @@ def screenshot(
     fmt: str = "png",
     quality: int = 90,
     hwnd: int | None = None,
+    source: str = "screen",
     fingerprint: bool = False,
 ) -> list[TextContent | ImageContent]:
-    """Capture the screen and return it as an image.
+    """Capture the screen or a window.
 
-    For looking and for verifying what happened - do NOT estimate click
-    coordinates from the image; hand the target to dexter_act() instead.
-
-    Region selection, in priority order: `window` (title substring) or `hwnd`
-    (that window's frame), explicit x/y/width/height, or the whole virtual
-    desktop (all monitors). max_side>0 downscales the longest edge so a
-    multi-monitor grab stays small in the agent's context; fmt='jpeg' with
-    quality shrinks the payload further. The text part reports the captured
-    region and the current cursor position; click/move coordinates use the
-    same physical-pixel space. fingerprint=True adds a sha256 of the returned
-    RGB pixels for cheap before/after comparison.
+    source="screen" (default): virtual desktop, explicit x/y/width/height, or
+    a window's screen rectangle. source="window": occlusion-safe PrintWindow
+    capture of `window`/`hwnd` without focusing it. max_side downscales the
+    longest edge; fmt="jpeg" + quality shrinks payload. fingerprint adds a
+    sha256 of the returned RGB pixels (screen source only).
     """
+    source = (source or "screen").strip().lower()
+    if source not in ("screen", "window"):
+        raise ValueError("source must be 'screen' or 'window'")
+    if source == "window":
+        if not window and hwnd is None:
+            raise ValueError("source='window' requires window= or hwnd=")
+        if any(v is not None for v in (x, y, width, height)):
+            raise ValueError("source='window' does not accept x/y/width/height")
+        if fingerprint:
+            raise ValueError("fingerprint is only supported for source='screen'")
+        return window_image(
+            title=window, hwnd=hwnd, max_side=max_side, fmt=fmt, quality=quality
+        )
     vx, vy, vw, vh = virtual_screen()
     area = (x, y, width, height)
     if not window and hwnd is None and any(v is not None for v in area) and not all(
@@ -428,7 +431,6 @@ def screenshot(
     ]
 
 
-@server.tool()
 @safe
 def window_image(
     title: str,
@@ -497,7 +499,6 @@ def image_diff(a: str, b: str, threshold: int = 16) -> str:
     return json.dumps(result, ensure_ascii=False)
 
 
-@server.tool()
 @safe
 def bg_click(
     title: str,
@@ -523,7 +524,7 @@ def bg_click(
     WM_NCLBUTTONDOWN/UP with HTMENU, so client messages never reach them.
     """
     wid, wtitle = _resolve_window(hwnd, title)
-    posted = background.click(wid, x, y, button=button, double=double, menu=menu)
+    posted = background_mod.click(wid, x, y, button=button, double=double, menu=menu)
     _audit("bg_click", {"title": wtitle, "hwnd": wid, "screen": [x, y],
                         "client": posted["client"], "button": button,
                         "double": double, "menu": menu})
@@ -533,7 +534,6 @@ def bg_click(
     )
 
 
-@server.tool()
 @safe
 def bg_menu(title: str, path: str, hwnd: int | None = None) -> str:
     """Execute a native menu item in the background by its menu path.
@@ -549,7 +549,7 @@ def bg_menu(title: str, path: str, hwnd: int | None = None) -> str:
     it is a prefix of, or contained in, the caption (case-insensitive).
     """
     wid, wtitle = _resolve_window(hwnd, title)
-    matched = background.menu_command(wid, path)
+    matched = background_mod.menu_command(wid, path)
     _audit("bg_menu", {"title": wtitle, "hwnd": wid, "path": path,
                        "matched": matched["matched"], "item_id": matched["item_id"]})
     return (
@@ -558,7 +558,6 @@ def bg_menu(title: str, path: str, hwnd: int | None = None) -> str:
     )
 
 
-@server.tool()
 @safe
 def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = None,
               hwnd: int | None = None) -> str:
@@ -569,14 +568,13 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
     x, y are physical desktop coordinates; default to the window's center.
     """
     wid, wtitle = _resolve_window(hwnd, title)
-    posted = background.scroll(wid, amount, x, y)
+    posted = background_mod.scroll(wid, amount, x, y)
     sx, sy = posted["screen"]
     cx, cy = posted["client"]
     _audit("bg_scroll", {"title": wtitle, "hwnd": wid, "screen": [sx, sy], "amount": amount})
     return f"posted {amount} wheel ticks to {wtitle!r} at client ({cx}, {cy}); cursor untouched"
 
 
-@server.tool()
 @safe
 def mouse_down(button: str = "left", x: int | None = None, y: int | None = None) -> str:
     """Press and hold a mouse button without releasing it (for selections/drags).
@@ -600,7 +598,6 @@ def mouse_down(button: str = "left", x: int | None = None, y: int | None = None)
     return f"mouse {button} down at ({cx}, {cy}); call mouse_up({button!r}) to release"
 
 
-@server.tool()
 @safe
 def mouse_up(button: str = "left", x: int | None = None, y: int | None = None) -> str:
     """Release a mouse button held by mouse_down()."""
@@ -620,7 +617,6 @@ def mouse_up(button: str = "left", x: int | None = None, y: int | None = None) -
     return f"mouse {button} up at ({cx}, {cy})"
 
 
-@server.tool()
 @safe
 def click(
     x: int,
@@ -684,7 +680,6 @@ def click(
     return f"clicked ({x}, {y}) {button}{mod_note}{suffix} (interval={interval}s)"
 
 
-@server.tool()
 @safe
 def move(x: int, y: int) -> str:
     """Move the cursor to (x, y) without clicking."""
@@ -693,7 +688,6 @@ def move(x: int, y: int) -> str:
     return f"moved to ({x}, {y})"
 
 
-@server.tool()
 @safe
 def scroll(x: int, y: int, amount: int) -> str:
     """Scroll the mouse wheel at (x, y); cursor moves there first.
@@ -707,7 +701,6 @@ def scroll(x: int, y: int, amount: int) -> str:
     return f"scrolled {amount} ticks at ({x}, {y})"
 
 
-@server.tool()
 @safe
 def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12) -> str:
     """Press and hold the left button at (x1, y1), drag to (x2, y2), release."""
@@ -761,7 +754,6 @@ def type_text(
     )
 
 
-@server.tool()
 @safe
 def press_key(
     keys: str,
@@ -791,7 +783,6 @@ def press_key(
     return _input_result(ctx, {"ok": True, "keys": keys, "focus_requested": focus})
 
 
-@server.tool()
 @safe
 def send_keys(
     keys: list[str],
@@ -855,7 +846,6 @@ def send_keys(
     )
 
 
-@server.tool()
 @safe
 def hold(key: str, window: str = "", hwnd: int | None = None, focus: bool = True) -> str:
     """Press and keep a key down until release() (e.g. hold("shift")).
@@ -887,7 +877,6 @@ def hold(key: str, window: str = "", hwnd: int | None = None, focus: bool = True
     )
 
 
-@server.tool()
 @safe
 def release(key: str, window: str = "", hwnd: int | None = None, focus: bool = True) -> str:
     """Release a key held by hold(); safe to call for a key that is not held."""
@@ -912,7 +901,6 @@ def release(key: str, window: str = "", hwnd: int | None = None, focus: bool = T
     return _input_result(ctx, result)
 
 
-@server.tool()
 @safe
 def repeat(
     key: str,
@@ -957,7 +945,6 @@ def repeat(
     )
 
 
-@server.tool()
 @safe
 def clipboard_get() -> str:
     """Read the clipboard as Unicode text.
@@ -970,7 +957,6 @@ def clipboard_get() -> str:
     return text
 
 
-@server.tool()
 @safe
 def clipboard_set(text: str) -> str:
     """Replace the clipboard with `text` (CJK/emoji safe).
@@ -983,7 +969,6 @@ def clipboard_set(text: str) -> str:
     return f"copied {count} characters"
 
 
-@server.tool()
 @safe
 def window_list(
     pid: int | None = None,
@@ -1018,7 +1003,6 @@ def window_list(
     return json.dumps(rows, ensure_ascii=False, indent=2)
 
 
-@server.tool()
 @safe
 def ui_tree(
     hwnd: int | None = None,
@@ -1046,7 +1030,6 @@ def ui_tree(
     return json.dumps(data, ensure_ascii=False)
 
 
-@server.tool()
 @safe
 def find_element(
     hwnd: int | None = None,
@@ -1078,7 +1061,6 @@ def find_element(
     return json.dumps(data, ensure_ascii=False)
 
 
-@server.tool()
 @safe
 def click_element(
     hwnd: int | None = None,
@@ -1133,7 +1115,6 @@ def click_element(
     )
 
 
-@server.tool()
 @safe
 def wait_window(
     title: str = "",
@@ -1177,7 +1158,6 @@ def wait_window(
     return json.dumps({"found": True, "waited_s": waited, "window": row}, ensure_ascii=False)
 
 
-@server.tool()
 @safe
 def wait_window_closed(
     title: str = "",
@@ -1217,7 +1197,6 @@ def wait_window_closed(
     )
 
 
-@server.tool()
 @safe
 def wait_title_change(
     hwnd: int | None = None,
@@ -1278,7 +1257,6 @@ def wait_title_change(
     )
 
 
-@server.tool()
 @safe
 def focus_window(
     title: str, restore: bool = False, maximize: bool = False, hwnd: int | None = None
@@ -1295,7 +1273,6 @@ def focus_window(
     )
 
 
-@server.tool()
 @safe
 def set_window_rect(
     title: str, x: int, y: int, width: int, height: int, hwnd: int | None = None
@@ -1328,7 +1305,6 @@ def set_window_rect(
     )
 
 
-@server.tool()
 @safe
 def minimize_window(title: str = "", hwnd: int | None = None) -> str:
     """Minimize a window; it stays alive and can be restored with
@@ -1341,7 +1317,6 @@ def minimize_window(title: str = "", hwnd: int | None = None) -> str:
     return f"minimized {wtitle!r} (hwnd={wid}, state={state})"
 
 
-@server.tool()
 @safe
 def set_window_state(
     title: str = "", state: str = "normal", hwnd: int | None = None
@@ -1368,7 +1343,6 @@ def set_window_state(
     )
 
 
-@server.tool()
 @safe
 def move_to_monitor(
     title: str = "", index: int = 0, hwnd: int | None = None
@@ -1420,7 +1394,6 @@ _CRITICAL_PROCESSES = {
 }
 
 
-@server.tool()
 @safe
 def close_window(
     title: str = "",
@@ -1490,7 +1463,6 @@ def close_window(
     return json.dumps(result, ensure_ascii=False)
 
 
-@server.tool()
 @safe
 def cursor_pos() -> str:
     """Current cursor position in physical pixels."""
@@ -1520,6 +1492,267 @@ def system_info() -> str:
         },
         indent=2,
     )
+
+
+@server.tool()
+@safe
+def background(
+    action: str,
+    title: str = "",
+    hwnd: int | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    button: str = "left",
+    double: bool = False,
+    path: str = "",
+    amount: int = 0,
+) -> str:
+    """Post input into a window without moving the cursor or focusing it.
+
+    action:
+      click  - x, y, button (left/right/middle), double
+      menu   - path "编辑,全选" via WM_COMMAND
+      scroll - amount wheel ticks (positive up), default window center
+    Use title or hwnd. Conventional Win32 only; Chromium often ignores it.
+    """
+    action = (action or "").strip().lower()
+    if action == "click":
+        if x is None or y is None:
+            raise ValueError("action='click' requires x and y")
+        return bg_click(title, x, y, button=button, double=double, hwnd=hwnd)
+    if action == "menu":
+        if not path:
+            raise ValueError("action='menu' requires path")
+        return bg_menu(title, path, hwnd=hwnd)
+    if action == "scroll":
+        return bg_scroll(title, amount, x, y, hwnd=hwnd)
+    raise ValueError("action must be click, menu or scroll")
+
+
+@server.tool()
+@safe
+def mouse(
+    action: str,
+    x: int | None = None,
+    y: int | None = None,
+    end_x: int | None = None,
+    end_y: int | None = None,
+    button: str = "left",
+    modifiers: list[str] | None = None,
+    count: int = 1,
+    interval: float = 0.1,
+    amount: int = 0,
+    steps: int = 12,
+) -> str:
+    """One mouse tool: click, move, down, up, scroll or drag.
+
+    click: x,y,button,modifiers,count,interval (count=2 for double-click).
+    move/down/up: x,y optional; scroll: x,y,amount; drag: x,y -> end_x,end_y.
+    Coordinates are virtual-desktop physical pixels.
+    """
+    action = (action or "").strip().lower()
+    if action == "click":
+        if x is None or y is None:
+            raise ValueError("action='click' requires x and y")
+        return click(x, y, button=button, modifiers=modifiers, count=count,
+                     interval=interval)
+    if action == "move":
+        if x is None or y is None:
+            raise ValueError("action='move' requires x and y")
+        return move(x, y)
+    if action == "down":
+        return mouse_down(button, x, y)
+    if action == "up":
+        return mouse_up(button, x, y)
+    if action == "scroll":
+        if x is None or y is None:
+            raise ValueError("action='scroll' requires x and y")
+        return scroll(x, y, amount)
+    if action == "drag":
+        if None in (x, y, end_x, end_y):
+            raise ValueError("action='drag' requires x, y, end_x and end_y")
+        return drag(x, y, end_x, end_y, steps=steps)
+    raise ValueError("action must be click, move, down, up, scroll or drag")
+
+
+@server.tool()
+@safe
+def keys(
+    action: str,
+    keys: list[str] | str = "",
+    interval: float = 0.05,
+    n: int = 5,
+    window: str = "",
+    hwnd: int | None = None,
+    focus: bool = True,
+) -> str:
+    """Keyboard combos and sequences.
+
+    action:
+      press   - one combo, e.g. "ctrl+c"
+      send    - list of combos/text; prefix "text:" for literal text
+      hold    - press and keep one key down
+      release - release one held key
+      repeat  - press one key n times
+    """
+    action = (action or "").strip().lower()
+    seq = [keys] if isinstance(keys, str) else list(keys or [])
+    if not seq or not all(str(k).strip() for k in seq):
+        raise ValueError("keys is empty")
+    one = seq[0] if len(seq) == 1 else ""
+    if action == "press":
+        if not one:
+            raise ValueError("action='press' requires exactly one combo")
+        return press_key(one, window=window, hwnd=hwnd, focus=focus)
+    if action == "send":
+        return send_keys(seq, interval=interval, window=window, hwnd=hwnd, focus=focus)
+    if action == "hold":
+        if not one:
+            raise ValueError("action='hold' requires exactly one key")
+        return hold(one, window=window, hwnd=hwnd, focus=focus)
+    if action == "release":
+        if not one:
+            raise ValueError("action='release' requires exactly one key")
+        return release(one, window=window, hwnd=hwnd, focus=focus)
+    if action == "repeat":
+        if not one:
+            raise ValueError("action='repeat' requires exactly one key")
+        return repeat(one, n=n, interval=interval, window=window, hwnd=hwnd, focus=focus)
+    raise ValueError("action must be press, send, hold, release or repeat")
+
+
+@server.tool()
+@safe
+def clipboard(action: str = "get", text: str = "") -> str:
+    """Read or replace Unicode clipboard text; action get|set.
+
+    get returns "" when no text is present. set replaces the clipboard with
+    text (CJK/emoji safe) and returns the character count.
+    """
+    action = (action or "get").strip().lower()
+    if action == "get":
+        return clipboard_get()
+    if action == "set":
+        return clipboard_set(text)
+    raise ValueError("action must be get or set")
+
+
+@server.tool()
+@safe
+def ui(
+    action: str,
+    hwnd: int | None = None,
+    title: str = "",
+    name: str = "",
+    role: str | None = None,
+    depth: int = 3,
+    text_only: bool = True,
+    max_nodes: int = 0,
+    max_depth: int = 8,
+    timeout: float = 0.0,
+    button: str = "left",
+    double: bool = False,
+    focus: bool = True,
+) -> str:
+    """UI Automation: tree, find element, or click element.
+
+    action tree: depth/text_only/max_nodes; find: name/role/max_depth/timeout;
+    click: name/role + physical click, focus=True first.
+    max_nodes=0 uses 400 for tree and 2000 for find.
+    """
+    action = (action or "").strip().lower()
+    if action == "tree":
+        return ui_tree(hwnd=hwnd, title=title, depth=depth, text_only=text_only,
+                       max_nodes=max_nodes or 400)
+    if action in ("find", "click"):
+        if not name:
+            raise ValueError("name is required for find/click")
+        if action == "find":
+            return find_element(
+                hwnd=hwnd, name=name, role=role, title=title, timeout=timeout,
+                max_depth=max_depth, max_nodes=max_nodes or 2000,
+            )
+        return click_element(
+            hwnd=hwnd, name=name, role=role, title=title, button=button,
+            double=double, timeout=timeout, focus=focus,
+        )
+    raise ValueError("action must be tree, find or click")
+
+
+@server.tool()
+@safe
+def window(
+    action: str,
+    title: str = "",
+    hwnd: int | None = None,
+    pid: int | None = None,
+    visible_only: bool = True,
+    min_width: int = 0,
+    min_height: int = 0,
+    title_substr: str = "",
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    restore: bool = False,
+    maximize: bool = False,
+    state: str = "normal",
+    index: int = 0,
+    force: bool = False,
+    timeout: float = 3.0,
+) -> str:
+    """Window management: list, focus, rect, state, close or move to monitor.
+
+    list: pid/visible_only/min_width/min_height/title_substr.
+    focus: restore/maximize; rect: x,y,width,height; state: normal/minimized/maximized;
+    close: force/timeout; to_monitor: index (0-based, as system_info reports).
+    """
+    action = (action or "").strip().lower()
+    if action == "list":
+        return window_list(pid=pid, visible_only=visible_only, min_width=min_width,
+                           min_height=min_height, title_substr=title_substr)
+    if action == "focus":
+        return focus_window(title, restore=restore, maximize=maximize, hwnd=hwnd)
+    if action == "rect":
+        if None in (x, y, width, height):
+            raise ValueError("action='rect' requires x, y, width and height")
+        return set_window_rect(title, x, y, width, height, hwnd=hwnd)
+    if action == "state":
+        return set_window_state(title, state=state, hwnd=hwnd)
+    if action == "close":
+        return close_window(title, hwnd=hwnd, force=force, timeout=timeout)
+    if action in ("to_monitor", "move_to_monitor"):
+        return move_to_monitor(title, index=index, hwnd=hwnd)
+    raise ValueError("action must be list, focus, rect, state, close or to_monitor")
+
+
+@server.tool()
+@safe
+def wait(
+    action: str,
+    title: str = "",
+    hwnd: int | None = None,
+    state: str = "visible",
+    timeout: float = 10.0,
+    interval: float = 0.1,
+    foreground: bool = False,
+) -> str:
+    """Wait for a window event: action open|closed|title.
+
+    open: state visible/exists/normal/maximized/minimized; closed: IsWindow gone;
+    title: title change, foreground=True follows the foreground window.
+    Polling replaces fixed sleep; timeout is clamped by the underlying tool.
+    """
+    action = (action or "").strip().lower()
+    if action == "open":
+        return wait_window(title, hwnd=hwnd, state=state, timeout=timeout,
+                           interval=interval)
+    if action == "closed":
+        return wait_window_closed(title, hwnd=hwnd, timeout=timeout, interval=interval)
+    if action == "title":
+        return wait_title_change(hwnd=hwnd, title=title, timeout=timeout,
+                                 interval=interval, foreground=foreground)
+    raise ValueError("action must be open, closed or title")
 
 
 @server.tool()

@@ -3,8 +3,8 @@
 Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 **Dexter-1 0.8B VLA** 模型做视觉点击：agent 只下"点哪里"的自然语言指令，不需要自己从截图里估坐标。
 
 - **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮
-- **键盘与精确控制**：`type_text`、`send_keys`、`hold/release`、`press_key`、`click`、`mouse_down/up`、`drag`、`scroll`、剪贴板读写与窗口等待等 36 个工具
-- **后台操作**：`window_image` / `bg_click` / `bg_menu` / `bg_scroll` 不抢前台、不动物理光标（能力有限，见文档）
+- **12 个精简工具**：变化检测、UIA、窗口、鼠标、键盘、剪贴板、等待、后台输入都按动作合并，避免几十个碎片工具占上下文
+- **后台操作**：`background(action="click|menu|scroll")` 不抢前台、不动物理光标（覆盖有限，见文档）
 - **两种入口**：stdio MCP server，或同能力的 CLI（适合不能注册本地 MCP 的宿主）
 
 仅支持 Windows 10/11 + Python ≥ 3.10。运行时依赖 `mcp`、`Pillow` 和 `uiautomation`。
@@ -47,7 +47,7 @@ opencode mcp add wincontrol --global -- <python> -m wincontrol_mcp.server
 ```
 wincontrol_mcp/
 ├── src/wincontrol_mcp/
-│   ├── server.py            # 36 个 MCP 工具：参数校验、审计、dexter_act 编排
+│   ├── server.py            # 12 个 MCP 工具：参数校验、审计、dexter_act 编排
 │   ├── cli.py               # 同能力的命令行前端
 │   ├── selftest.py          # stdio 冒烟测试（只读）
 │   ├── config.py            # 路径与运行时数据目录
@@ -61,14 +61,14 @@ wincontrol_mcp/
 │   │   ├── clipboard.py     # CF_UNICODETEXT 剪贴板读写、占用重试
 │   │   ├── input.py         # SendInput / mouse_event / Unicode 输入
 │   │   ├── capture.py       # PrintWindow 离屏渲染、PNG/JPEG 编码
-│   │   ├── background.py    # post 消息：bg_click / bg_menu / bg_scroll
+│   │   ├── background.py    # post 消息：background 的 click/menu/scroll
 │   │   └── process.py       # 提权查询、进程映像路径
 │   └── dexter/
 │       ├── service.py       # 按需启动、pid 接管、空闲停服
 │       └── driver.py        # 闭环驱动（在 dexter venv 里独立运行）
 ├── docs/
 │   ├── architecture.md      # 分层、数据流、线程与错误模型
-│   ├── tools.md             # 36 个工具的参数与边界
+│   ├── tools.md             # 12 个工具的参数与边界
 │   └── dexter.md            # Dexter-1 接入、协议、调参、排障
 ├── pyproject.toml
 ├── server.py                # 兼容 shim
@@ -82,34 +82,33 @@ wincontrol_mcp/
 
 | 工具 | 用途 |
 |---|---|
-| `screenshot` | 截虚拟桌面 / 指定区域 / 指定窗口，可降采样、JPEG 压缩、`fingerprint=True` 返回 sha256 |
-| `window_image` | PrintWindow 后台截窗，被遮挡也能截、不抢前台 |
-| `image_diff` | 两张图逐像素比较，返回 changed_ratio、变化并集 bbox |
 | `dexter_act` | **默认点击入口**：本地 0.8B 模型看图定位并点击/滚动 |
-| `ui_tree` / `find_element` / `click_element` | UIA 按可访问名查树、定位、点击（Chromium 需开无障碍） |
-| `click` / `move` / `drag` / `scroll` | 已知精确坐标的注入操作 |
-| `type_text` / `press_key` | Unicode 文本输入（`enter=True` 可回车）、组合键 |
-| `send_keys` / `hold` / `release` / `repeat` | 键序列与文本混排、按住修饰键、重复按键 |
-| `clipboard_get` / `clipboard_set` | 读/写剪贴板 Unicode 文本，占用时重试 |
-| `wait_window` / `wait_window_closed` / `wait_title_change` | 等窗口出现、关闭或标题变化，替代固定 sleep |
-| `bg_click` / `bg_menu` / `bg_scroll` | 后台消息注入（覆盖有限） |
-| `window_list` / `focus_window` / `set_window_rect` | 窗口枚举、前台、摆放 |
-| `cursor_pos` / `system_info` | 光标与屏幕/DPI/提权状态 |
+| `screenshot` | 截桌面/区域/窗口；`source="window"` 用 PrintWindow 后台截窗，支持降采样、JPEG、`fingerprint` |
+| `image_diff` | 两张图逐像素比较，返回 changed_ratio、变化并集 bbox |
+| `window` | `action="list|focus|rect|state|close|to_monitor"`：枚举、前台、摆放、最小化/最大化、关闭、跨屏移动 |
+| `wait` | `action="open|closed|title"`：等窗口出现、关闭或标题变化，替代固定 sleep |
+| `ui` | `action="tree|find|click"`：UIA 查树、按可访问名定位、物理点击 |
+| `mouse` | `action="click|move|down|up|scroll|drag"`：鼠标全操作；click 支持 modifiers/count/interval |
+| `keys` | `action="press|send|hold|release|repeat"`：组合键、键序列、按住/释放、重复 |
+| `type_text` | Unicode 文本输入（CJK/emoji 安全），`enter=True` 可回车 |
+| `clipboard` | `action="get|set"`：读写剪贴板 Unicode 文本 |
+| `background` | `action="click|menu|scroll"`：向窗口消息队列注入，不抢前台、不动物理光标 |
+| `system_info` | 虚拟桌面、monitors/DPI、提权状态和当前光标 |
 
 参数、返回值和实测边界见 [docs/tools.md](docs/tools.md)。
 
 ### 坐标系与窗口句柄
 
-- 所有坐标、`rect`、`capture` 都是**物理像素**（进程是 per-monitor v2 aware）。`window_list` 的 `rect_logical` 是同一矩形在 96-DPI 逻辑空间的值，供 DPI-unaware 工具对照，不要拿它去点。
-- `window_list` 按 z 序返回 `hwnd / state / rect / siblings`。Chrome 每个 tab 一个顶层窗口，同 `(pid, rect, class)` 只保留最前一条，其余放进 `siblings`。
-- 窗口类工具都接受 `hwnd=` 或 `title=`（二选一）；`hwnd` 不随标签页标题变化，长链路优先用它，用 `hwnd` 时 `title` 传空串。
+- 所有坐标、`rect`、`capture` 都是**物理像素**（进程是 per-monitor v2 aware）。`window(action="list")` 的 `rect_logical` 是同一矩形在 96-DPI 逻辑空间的值，供 DPI-unaware 工具对照，不要拿它去点。
+- `window(action="list")` 按 z 序返回 `hwnd / state / rect / siblings`。Chrome 每个 tab 一个顶层窗口，同 `(pid, rect, class)` 只保留最前一条，其余放进 `siblings`。
+- `window` / `ui` / `keys` / `type_text` / `wait` / `background` 都接受 `hwnd=` 或 `title=`（二选一）；`hwnd` 不随标签页标题变化，长链路优先用它，用 `hwnd` 时 `title` 传空串。
 - `dexter_act` 的 1280×800 捕获框默认 `anchor="auto"`：窗口大于捕获框时居中，否则贴左上角。窗口在 1440p 上最大化时，贴左上角的框只到 y=800，目标在更下方就会全程 `impossible`。
 - `dexter_act` 连续 N 步（默认 8）`impossible`/`none` 会立即中止并返回 `aborted="target_outside_capture"`、`capture`、`window_rect`、`window_scale`，不再烧满 `max_seconds`，也不会在失败阶段扫动物理光标；失败/超时默认把光标放回调用起点（`restore_cursor=True`）。
-- `type_text` / `press_key` 也接受 `window=` 或 `hwnd=`，返回 `target_hwnd` 与注入前后的 `foreground_hwnd/title`；`focus=True`（默认）切前台失败会直接报错，不盲发。Chrome 地址栏用 **F6**，`ctrl+l` 可能被页面脚本截走。
-- `ui_tree` / `find_element` / `click_element` 走 Windows UIA，`bbox`/`center` 都是物理像素。Chromium 页面内容需 Chrome 以 `--force-renderer-accessibility` 启动；否则只暴露浏览器框架和 Document 名称。`ui_tree` 会自动附加 `Chrome_RenderWidgetHostHWND` 子树。
-- `clipboard_get` / `clipboard_set` 只处理 CF_UNICODETEXT（中文/emoji 安全），审计只记字符数。`wait_window` / `wait_window_closed` / `wait_title_change` 用轮询替代固定 `sleep`；`wait_title_change(foreground=True)` 适合捕获 Chrome tab 切换（每个 tab 是独立顶层 hwnd）。
-- `screenshot(fingerprint=True)` 返回的 sha256 是**返回图**（降采样后）的 RGB 哈希。`image_diff` 接受绝对路径、`data:` URL 或原始 base64，要求两图尺寸一致；`bbox` 是图片像素坐标，若截图降过采样就不要直接当桌面坐标用。
-- `send_keys` 把 `ctrl+a`、`enter`、`f6` 当按键，把 `hello`、URL 当文本；要输入带 `+` 的字面文本用 `text:a+b`。`hold`/`release` 可跨调用按住修饰键，服务端不会自动释放。
+- `keys` / `type_text` 也接受 `window=` 或 `hwnd=`，返回 `target_hwnd` 与注入前后的 `foreground_hwnd/title`；`focus=True`（默认）切前台失败会直接报错，不盲发。Chrome 地址栏用 **F6**，`ctrl+l` 可能被页面脚本截走。
+- `ui(action="tree|find|click")` 走 Windows UIA，`bbox`/`center` 都是物理像素。Chromium 页面内容需 Chrome 以 `--force-renderer-accessibility` 启动；否则只暴露浏览器框架和 Document 名称。
+- `clipboard(action="get|set")` 只处理 CF_UNICODETEXT（中文/emoji 安全），审计只记字符数。`wait(action="open|closed|title")` 用轮询替代固定 `sleep`；`wait(action="title", foreground=True)` 适合捕获 Chrome tab 切换。
+- `screenshot(source="window")` 用 PrintWindow，被遮挡也能截、不抢前台；`screenshot(fingerprint=True)` 返回的 sha256 是**返回图**（降采样后）的 RGB 哈希。`image_diff` 接受绝对路径、`data:` URL 或原始 base64，要求两图尺寸一致。
+- `keys(action="send")` 把 `ctrl+a`、`enter`、`f6` 当按键，把 `hello`、URL 当文本；要输入带 `+` 的字面文本用 `text:a+b`。`keys(action="hold|release")` 可跨调用按住修饰键，服务端不会自动释放。
 
 ## Dexter-1 接入
 
@@ -140,6 +139,7 @@ wincontrol_mcp/
 ## 测试
 
 ```powershell
+python -m pytest -q tests                 # 单元/路由测试
 python -m wincontrol_mcp.selftest        # stdio 握手 + 只读工具 + 错误路径
 python -m wincontrol_mcp info            # 屏幕/DPI/提权
 python wincontrol_cli.py dexter "Click the CLICK ME button." --window "<title>"
@@ -150,7 +150,7 @@ python wincontrol_cli.py dexter "Click the CLICK ME button." --window "<title>"
 1. **UIPI**：普通权限进程无法向管理员/高完整性窗口注入输入；`system_info().elevated` 为 `false` 时即受此限制。
 2. **完全控制权**：等于把鼠标键盘交给 agent。所有变更动作写 `actions.log`，便于复查。
 3. **Dexter-1 只会鼠标**：不会键盘、不会规划、不会判断任务完成；规划与校验仍归 agent。
-4. **后台消息覆盖有限**：原生菜单用 `bg_menu`（WM_COMMAND）可靠；自绘控件、Chromium/Electron 基本无效。
+4. **后台消息覆盖有限**：原生菜单用 `background(action="menu")`（WM_COMMAND）可靠；自绘控件、Chromium/Electron 基本无效。
 
 ## License
 
