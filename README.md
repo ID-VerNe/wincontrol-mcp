@@ -26,7 +26,7 @@ python -m wincontrol_mcp dexter "Click the File menu." --window "Notepad++"
 # stdio MCP
 python -m wincontrol_mcp.server
 
-# 自检（只调只读工具，不注入输入）
+# 自检（注入到临时探针窗口，不碰用户窗口）
 python -m wincontrol_mcp.selftest
 ```
 
@@ -52,7 +52,8 @@ wincontrol_mcp/
 ├── src/wincontrol_mcp/
 │   ├── server.py            # 12 个 MCP 工具：参数校验、审计、dexter_act 编排
 │   ├── cli.py               # 同能力的命令行前端
-│   ├── selftest.py          # stdio 冒烟测试（只读）
+│   ├── selftest.py          # stdio 冒烟 + 真实注入自检
+│   ├── probe.py             # 自检用临时 Win32 窗口（记录文本/按键/点击）
 │   ├── config.py            # 路径与运行时数据目录
 │   ├── audit.py             # actions.log JSON-lines 审计
 │   ├── wait.py              # 通用轮询（窗口出现/关闭/标题变化）
@@ -148,7 +149,7 @@ wincontrol_mcp/
 
 ```powershell
 python -m pytest -q tests                 # 单元/路由测试
-python -m wincontrol_mcp.selftest        # stdio 握手 + 只读工具 + 错误路径
+python -m wincontrol_mcp.selftest        # stdio + 真实注入/焦点落点 + 错误路径
 python -m wincontrol_mcp info            # 屏幕/DPI/提权/完整性
 python -m wincontrol_mcp info --relaunch # 走 UAC 重启为管理员（独立进程）
 python wincontrol_cli.py dexter "Click the CLICK ME button." --window "<title>"

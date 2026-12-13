@@ -39,6 +39,8 @@
 | `win32/process.py` | 提权状态、token 完整性级别（UIPI）、进程映像路径 | ctypes |
 | `dexter/service.py` | 服务就绪探测、冷启动、pid 接管、空闲停服 | `mcp`（ToolError） |
 | `dexter/driver.py` | 单条指令的闭环：截屏→发帧→执行手势→结果 JSON | dexter venv（websockets/vla_protocol/Pillow） |
+| `probe.py` | selftest 专用临时窗口：记录 WM_CHAR、Ctrl 组合键、左键点击 | 仅 ctypes |
+| `selftest.py` | stdio 握手、只读冒烟、真实注入与焦点落点自检 | stdlib + `probe` |
 | `config.py` | 包路径、仓库根、数据目录 | 仅 stdlib |
 | `audit.py` | JSON-lines 审计，带进程内锁 | 仅 stdlib |
 

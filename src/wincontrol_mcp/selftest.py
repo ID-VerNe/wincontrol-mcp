@@ -1,8 +1,9 @@
 """Smoke-test the wincontrol MCP server over stdio.
 
-Spawns the server, does the MCP handshake, lists tools, and calls the read-only
-tools (system_info, window list, screenshot -> saved to the data directory).
-No mouse or keyboard events are injected, so it is safe to run anytime.
+Spawns the server, does the MCP handshake, lists tools, calls read-only tools,
+then creates two local probe windows and verifies real text/key/click
+injection (including a deliberately stolen focus). The probe windows are
+destroyed on exit; the only file written is the existing selftest screenshot.
 
     python -m wincontrol_mcp.selftest
 """
@@ -15,19 +16,107 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 
 from wincontrol_mcp.config import PACKAGE_DIR, SELFTEST_IMAGE
+from wincontrol_mcp.probe import InjectionProbe
+from wincontrol_mcp.win32.input import cursor_pos
+from wincontrol_mcp.win32.structures import user32
 
 SERVER = os.path.join(PACKAGE_DIR, "server.py")
 
 
+def _injection_checks(call_text) -> None:
+    """Exercise type_text/keys/click against a throwaway Win32 window."""
+    target = InjectionProbe("wincontrol selftest target")
+    intruder = InjectionProbe("wincontrol selftest intruder")
+    last: dict = {}
+    key_sequence: list[str] = []
+    saved_cursor = cursor_pos()
+    try:
+        target.__enter__()
+        intruder.__enter__()
+        call_text("window", {"action": "focus", "hwnd": target.hwnd})
+        if not target.is_foreground():
+            raise RuntimeError("target probe did not become foreground")
+
+        last["type_text"] = json.loads(
+            call_text("type_text", {"text": "hello", "hwnd": target.hwnd})
+        )
+        if not last["type_text"].get("ok"):
+            raise RuntimeError(f"type_text failed: {last['type_text']}")
+
+        for combo in ("ctrl+a", "ctrl+l"):
+            key_sequence.append(combo)
+            last[combo] = json.loads(
+                call_text("keys", {"action": "press", "keys": combo, "hwnd": target.hwnd})
+            )
+            if not last[combo].get("ok"):
+                raise RuntimeError(f"press {combo} failed: {last[combo]}")
+
+        x, y = target.center_screen()
+        last["click"] = call_text("mouse", {"action": "click", "x": x, "y": y})
+        if "clicked" not in last["click"]:
+            raise RuntimeError(f"mouse click failed: {last['click']}")
+        time.sleep(0.2)
+
+        state = target.snapshot()
+        if state["text"] != "hello":
+            raise RuntimeError(f"target did not receive typed text: {state}")
+        if state["ctrl_a"] < 1:
+            raise RuntimeError(f"target did not receive ctrl+a: {state}")
+        if state["ctrl_l"] < 1:
+            raise RuntimeError(f"target did not receive ctrl+l: {state}")
+        if state["clicks"] < 1:
+            raise RuntimeError(f"target did not receive a click: {state}")
+
+        # Deliberately steal focus, then send with focus=False. The server must
+        # report a landing mismatch instead of silently claiming success.
+        call_text("window", {"action": "focus", "hwnd": intruder.hwnd})
+        if not intruder.is_foreground():
+            raise RuntimeError("intruder probe did not become foreground")
+        last["mismatch"] = json.loads(
+            call_text("type_text", {"text": "stolen", "hwnd": target.hwnd, "focus": False})
+        )
+        warning = last["mismatch"].get("warning", "")
+        if "not foreground" not in warning:
+            raise RuntimeError(f"focus mismatch was not reported: {last['mismatch']}")
+        time.sleep(0.2)
+        if target.text() != "hello":
+            raise RuntimeError(f"target received stolen text: {target.snapshot()}")
+        if "stolen" not in intruder.text():
+            raise RuntimeError(f"intruder did not receive the foreground send: {intruder.snapshot()}")
+
+        print(
+            "injection checks ok: type_text, ctrl+a, ctrl+l, click, "
+            "focus-mismatch warning"
+        )
+    except Exception as exc:
+        print(
+            f"injection details: error={exc!r}; "
+            f"target={target.describe()}; intruder={intruder.describe()}; "
+            f"key_sequence={key_sequence}; "
+            f"last={json.dumps(last, ensure_ascii=False, default=str)}"
+        )
+        raise
+    finally:
+        target.close()
+        intruder.close()
+        user32.SetCursorPos(int(saved_cursor[0]), int(saved_cursor[1]))
+
+
 def main() -> int:
+    env = os.environ.copy()
+    # The injection checks need real SendInput; a globally exported dry-run
+    # would otherwise turn them into no-ops and make the selftest lie.
+    env.pop("WINCONTROL_DRY_RUN", None)
     proc = subprocess.Popen(
         [sys.executable, SERVER],
         stdin=subprocess.PIPE,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
+        env=env,
     )
 
     # Drain stderr in the background so a chatty server can never stall on it.
@@ -53,6 +142,22 @@ def main() -> int:
             err = b"".join(err_chunks).decode("utf-8", "replace")
             raise RuntimeError(f"server closed stdout; stderr:\n{err}")
         return json.loads(line)
+
+    next_id = 20
+
+    def call_text(name: str, args: dict) -> str:
+        nonlocal next_id
+        next_id += 1
+        send({"jsonrpc": "2.0", "id": next_id, "method": "tools/call",
+              "params": {"name": name, "arguments": args}})
+        resp = recv()
+        result = resp.get("result", {})
+        if result.get("isError"):
+            raise RuntimeError(f"{name} error: {result}")
+        for block in result.get("content", []):
+            if block.get("type") == "text":
+                return block["text"]
+        raise RuntimeError(f"{name} returned no text content: {result}")
 
     try:
         send({
@@ -93,6 +198,8 @@ def main() -> int:
                     with open(SELFTEST_IMAGE, "wb") as f:
                         f.write(base64.b64decode(block["data"]))
                     print(f"{name}: image saved -> {SELFTEST_IMAGE} ({len(block['data']) // 1024} KB b64)")
+
+        _injection_checks(call_text)
 
         # Intentional failure: out-of-bounds click is rejected at validation
         # (no mouse event is sent). The server must return an error result and
