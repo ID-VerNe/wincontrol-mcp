@@ -285,3 +285,22 @@ def set_window_rect(hwnd: int, x: int, y: int, w: int, h: int) -> bool:
         wintypes.HWND(hwnd), wintypes.HWND(0),
         int(x), int(y), int(w), int(h), SWP_NOZORDER | SWP_SHOWWINDOW,
     ))
+
+
+def child_windows(hwnd: int, class_name: str | None = None) -> list[int]:
+    """Descendant child windows, optionally filtered by class name.
+
+    Chromium puts its web content in a ``Chrome_RenderWidgetHostHWND`` child
+    that is not part of the top-level UIA tree, so callers need this to reach
+    the page.
+    """
+    found: list[int] = []
+
+    @WNDENUMPROC
+    def collect(child, _lparam):
+        if class_name is None or window_class(child) == class_name:
+            found.append(int(child))
+        return True
+
+    user32.EnumChildWindows(wintypes.HWND(hwnd), collect, 0)
+    return found

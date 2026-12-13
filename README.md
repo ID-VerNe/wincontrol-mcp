@@ -3,7 +3,7 @@
 Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 **Dexter-1 0.8B VLA** 模型做视觉点击：agent 只下"点哪里"的自然语言指令，不需要自己从截图里估坐标。
 
 - **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮
-- **键盘与精确控制**：`type_text`、`press_key`、`click`、`drag`、`scroll` 等 16 个工具
+- **键盘与精确控制**：`type_text`、`press_key`、`click`、`drag`、`scroll` 等 20 个工具
 - **后台操作**：`window_image` / `bg_click` / `bg_menu` / `bg_scroll` 不抢前台、不动物理光标（能力有限，见文档）
 - **两种入口**：stdio MCP server，或同能力的 CLI（适合不能注册本地 MCP 的宿主）
 
@@ -47,7 +47,7 @@ opencode mcp add wincontrol --global -- <python> -m wincontrol_mcp.server
 ```
 wincontrol_mcp/
 ├── src/wincontrol_mcp/
-│   ├── server.py            # 17 个 MCP 工具：参数校验、审计、dexter_act 编排
+│   ├── server.py            # 20 个 MCP 工具：参数校验、审计、dexter_act 编排
 │   ├── cli.py               # 同能力的命令行前端
 │   ├── selftest.py          # stdio 冒烟测试（只读）
 │   ├── config.py            # 路径与运行时数据目录
@@ -65,7 +65,7 @@ wincontrol_mcp/
 │       └── driver.py        # 闭环驱动（在 dexter venv 里独立运行）
 ├── docs/
 │   ├── architecture.md      # 分层、数据流、线程与错误模型
-│   ├── tools.md             # 17 个工具的参数与边界
+│   ├── tools.md             # 20 个工具的参数与边界
 │   └── dexter.md            # Dexter-1 接入、协议、调参、排障
 ├── pyproject.toml
 ├── server.py                # 兼容 shim
@@ -82,6 +82,7 @@ wincontrol_mcp/
 | `screenshot` | 截虚拟桌面 / 指定区域 / 指定窗口，可降采样与 JPEG 压缩 |
 | `window_image` | PrintWindow 后台截窗，被遮挡也能截、不抢前台 |
 | `dexter_act` | **默认点击入口**：本地 0.8B 模型看图定位并点击/滚动 |
+| `ui_tree` / `find_element` / `click_element` | UIA 按可访问名查树、定位、点击（Chromium 需开无障碍） |
 | `click` / `move` / `drag` / `scroll` | 已知精确坐标的注入操作 |
 | `type_text` / `press_key` | Unicode 文本输入、组合键 |
 | `bg_click` / `bg_menu` / `bg_scroll` | 后台消息注入（覆盖有限） |
@@ -98,6 +99,7 @@ wincontrol_mcp/
 - `dexter_act` 的 1280×800 捕获框默认 `anchor="auto"`：窗口大于捕获框时居中，否则贴左上角。窗口在 1440p 上最大化时，贴左上角的框只到 y=800，目标在更下方就会全程 `impossible`。
 - `dexter_act` 连续 N 步（默认 8）`impossible`/`none` 会立即中止并返回 `aborted="target_outside_capture"`、`capture`、`window_rect`、`window_scale`，不再烧满 `max_seconds`，也不会在失败阶段扫动物理光标；失败/超时默认把光标放回调用起点（`restore_cursor=True`）。
 - `type_text` / `press_key` 也接受 `window=` 或 `hwnd=`，返回 `target_hwnd` 与注入前后的 `foreground_hwnd/title`；`focus=True`（默认）切前台失败会直接报错，不盲发。Chrome 地址栏用 **F6**，`ctrl+l` 可能被页面脚本截走。
+- `ui_tree` / `find_element` / `click_element` 走 Windows UIA，`bbox`/`center` 都是物理像素。Chromium 页面内容需 Chrome 以 `--force-renderer-accessibility` 启动；否则只暴露浏览器框架和 Document 名称。`ui_tree` 会自动附加 `Chrome_RenderWidgetHostHWND` 子树。
 
 ## Dexter-1 接入
 

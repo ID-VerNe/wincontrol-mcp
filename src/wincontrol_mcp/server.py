@@ -13,6 +13,8 @@ Lets an AI agent see the screen and drive mouse/keyboard directly:
 - bg_click / bg_menu / bg_scroll
                       background input posted into a window's message queue
                       (physical cursor untouched, window not focused)
+- ui_tree / find_element / click_element
+                      UI Automation tree, lookup by accessible name, click
 - window_list / focus_window / set_window_rect / cursor_pos / system_info
 
 Coordinate space: physical pixels of the virtual desktop (the space
@@ -48,6 +50,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ImageContent, TextContent
 from PIL import ImageGrab
 
+from wincontrol_mcp import uia as uia_mod
 from wincontrol_mcp.audit import audit as _audit, text_payload as _text_payload
 from wincontrol_mcp.config import SERVER_STDERR_LOG
 from wincontrol_mcp.dexter.service import (
@@ -654,6 +657,121 @@ def window_list(
             continue
         rows.append(row)
     return json.dumps(rows, ensure_ascii=False, indent=2)
+
+
+@server.tool()
+@safe
+def ui_tree(
+    hwnd: int | None = None,
+    title: str = "",
+    depth: int = 3,
+    text_only: bool = True,
+    max_nodes: int = 400,
+) -> str:
+    """Dump the UI Automation tree of a window (read-only).
+
+    Each node carries `role`, `name`, `automation_id`, physical-pixel `bbox`
+    and `center`. `text_only` drops unnamed leaf nodes but keeps unnamed
+    containers that lead to named children. Chromium's web content lives in a
+    separate `Chrome_RenderWidgetHostHWND`; it is attached as an extra
+    renderer node so page elements are visible without passing that hwnd.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    data = uia_mod.tree(wid, depth=depth, text_only=text_only, max_nodes=max_nodes)
+    data["title"] = wtitle
+    _audit(
+        "ui_tree",
+        {"hwnd": wid, "depth": data["depth"], "nodes": data["nodes"],
+         "truncated": data["truncated"]},
+    )
+    return json.dumps(data, ensure_ascii=False)
+
+
+@server.tool()
+@safe
+def find_element(
+    hwnd: int | None = None,
+    name: str = "",
+    role: str | None = None,
+    title: str = "",
+    timeout: float = 0.0,
+    max_depth: int = 8,
+    max_nodes: int = 2000,
+) -> str:
+    """Find a UIA element by accessible name, optionally filtered by role.
+
+    Exact names win, then prefix/substring, then fuzzy similarity. Returns
+    `found`, `element` and the top-3 `candidates` with a `score`; a miss is
+    reported with candidates instead of silence. `timeout=0` still searches
+    for up to ~0.6s so a missing target fails inside the 1s budget.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    data = uia_mod.find(
+        wid, name, role=role, timeout=timeout, max_depth=max_depth, max_nodes=max_nodes
+    )
+    data["hwnd"] = wid
+    data["title"] = wtitle
+    _audit(
+        "find_element",
+        {"hwnd": wid, "name": name, "role": role, "found": data["found"],
+         "scanned": data["scanned"], "truncated": data["truncated"]},
+    )
+    return json.dumps(data, ensure_ascii=False)
+
+
+@server.tool()
+@safe
+def click_element(
+    hwnd: int | None = None,
+    name: str = "",
+    role: str | None = None,
+    title: str = "",
+    button: str = "left",
+    double: bool = False,
+    timeout: float = 0.0,
+    focus: bool = True,
+) -> str:
+    """Find a UIA element by name and click its bounding-box centre.
+
+    The physical mouse is used (not the Invoke pattern), so custom controls
+    work too. The window is brought forward first unless focus=False; an
+    unfocusable window fails before any click. A miss raises ToolError with
+    the top-3 candidates.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    if is_minimized(wid):
+        show_window(wid, restore=True)
+        time.sleep(0.25)
+    if focus and not focus_only(wid):
+        time.sleep(0.15)
+        if not focus_only(wid):
+            raise ToolError(
+                f"could not focus {wtitle!r} (hwnd={wid}); refusing to click an element "
+                "in a background window"
+            )
+    found = uia_mod.find(wid, name, role=role, timeout=timeout)
+    if not found["found"]:
+        cands = ", ".join(
+            f"{c['name']!r} ({c['role']}, score={c['score']})" for c in found["candidates"]
+        )
+        raise ToolError(
+            f"no visible element matching {name!r} in {wtitle!r}"
+            + (f"; closest: {cands}" if cands else "")
+        )
+    element = found["element"]
+    center = element.get("center")
+    if not center:
+        raise ToolError(f"element {name!r} has no clickable bounding box")
+    click(center[0], center[1], button=button, double=double)
+    _audit(
+        "click_element",
+        {"hwnd": wid, "name": element["name"], "role": element["role"],
+         "bbox": element["bbox"], "center": center},
+    )
+    return json.dumps(
+        {"ok": True, "hwnd": wid, "title": wtitle, "element": element},
+        ensure_ascii=False,
+    )
 
 
 @server.tool()

@@ -12,6 +12,7 @@ license = { text = "MIT" }
 dependencies = [
     "mcp>=2.2.0",
     "pillow>=10.0",
+    "uiautomation>=2.0.29",
 ]
 
 [project.optional-dependencies]

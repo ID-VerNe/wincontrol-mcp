@@ -61,6 +61,20 @@ dexter_act(instruction, window?, x?, y?, width?, height?, hwnd?,
 - `type_after` / `press_enter`：点击成功后输入文本 / 回车
 - 返回 driver 的 `RESULT_JSON`：`capture`、`window_rect`、`window_scale`、`anchor`、`planned`、`executed`、`finished`、`aborted`、`error`、前后截图路径
 
+### ui_tree / find_element / click_element（UIA）
+
+```text
+ui_tree(hwnd?, title?, depth=3, text_only=True, max_nodes=400)
+find_element(hwnd?, title?, name, role?, timeout=0, max_depth=8, max_nodes=2000)
+click_element(hwnd?, title?, name, role?, button="left", double=False, timeout=0, focus=True)
+```
+
+- 走 Windows UI Automation，`bbox`/`center` 为物理像素；`role` 接受 `Button` 或 `ButtonControl`
+- `find_element` 精确 > 前缀 > 包含 > 模糊；找不到也返回 top-3 `candidates`（带 `score`），不静默
+- `click_element` 物理点击 bbox 中心；`focus=True` 先切前台，切不过去直接报错、不点击
+- Chromium 页面内容需 Chrome 以 `--force-renderer-accessibility` 启动；`ui_tree` 会自动附加 `Chrome_RenderWidgetHostHWND` 子树
+- `timeout=0` 也会搜约 0.6s；`truncated=true` 表示节点/时间预算用完，结果可能不完整
+
 ### click
 
 ```text
