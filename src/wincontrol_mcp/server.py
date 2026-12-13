@@ -203,6 +203,21 @@ def _check_bounds(x: int, y: int) -> None:
         raise ValueError(f"({x}, {y}) is outside the virtual desktop [{vx}, {vy}, {vx + vw}, {vy + vh}]")
 
 
+def _dry_run_enabled() -> bool:
+    return os.environ.get("WINCONTROL_DRY_RUN", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
+
+def _dry_run_result(action: str, **detail) -> str:
+    """Audit and return a no-side-effect result for a mutating action."""
+    _audit(action, {**detail, "dry_run": True})
+    return json.dumps(
+        {"dry_run": True, "action": action, **detail},
+        ensure_ascii=False,
+    )
+
+
 def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
     """Resolve hwnd/title (exactly one) to a live window and its current title."""
     needle = (title or "").strip()
@@ -231,19 +246,19 @@ def _foreground_info() -> tuple[int, str]:
     return wid, (window_title(wid) if wid else "")
 
 
-def _input_target(hwnd: int | None, title: str, focus: bool) -> dict:
+def _input_target(hwnd: int | None, title: str, focus: bool, dry_run: bool = False) -> dict:
     """Resolve an optional input target and report where the keys will land.
 
     With focus=True a named target must actually reach the foreground;
     otherwise the call fails instead of typing into whatever happens to be
     in front. An unnamed target keeps the old "type into current focus"
-    behaviour.
+    behaviour. dry_run skips window state changes and foreground requests.
     """
     target = None
     target_title = ""
     if hwnd is not None or (title or "").strip():
         target, target_title = _resolve_window(hwnd, title)
-        if focus:
+        if focus and not dry_run:
             if is_minimized(target):
                 show_window(target, restore=True)
                 time.sleep(0.25)
@@ -271,6 +286,17 @@ def _input_target(hwnd: int | None, title: str, focus: bool) -> dict:
     return ctx
 
 
+def _input_context(hwnd: int | None, title: str, focus: bool, dry: bool) -> dict:
+    """Call _input_target without the new keyword on the normal path.
+
+    Keeping the no-dry call signature unchanged avoids breaking callers/tests
+    that wrap or monkeypatch _input_target.
+    """
+    if dry:
+        return _input_target(hwnd, title, focus, dry_run=True)
+    return _input_target(hwnd, title, focus)
+
+
 def _input_result(ctx: dict, extra: dict) -> str:
     """Finish the before/after foreground snapshot and serialise the reply."""
     after_hwnd, after_title = _foreground_info()
@@ -280,6 +306,11 @@ def _input_result(ctx: dict, extra: dict) -> str:
         "foreground_after_hwnd": after_hwnd,
         "foreground_after_title": after_title,
     }
+    if extra.get("dry_run"):
+        # Nothing was injected, so "input went to the foreground window" and
+        # "foreground changed during injection" would both be false alarms.
+        result.pop("warning", None)
+        return json.dumps(result, ensure_ascii=False)
     if after_hwnd != ctx["foreground_hwnd"]:
         changed = (
             f"foreground changed during injection: hwnd {ctx['foreground_hwnd']} -> "
@@ -530,6 +561,13 @@ def bg_click(
     WM_NCLBUTTONDOWN/UP with HTMENU, so client messages never reach them.
     """
     wid, wtitle = _resolve_window(hwnd, title)
+    if button not in _BUTTON_FLAGS:
+        raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    if _dry_run_enabled():
+        return _dry_run_result(
+            "bg_click", title=wtitle, hwnd=wid, screen=[x, y],
+            button=button, double=double, menu=menu,
+        )
     posted = background_mod.click(wid, x, y, button=button, double=double, menu=menu)
     _audit("bg_click", {"title": wtitle, "hwnd": wid, "screen": [x, y],
                         "client": posted["client"], "button": button,
@@ -555,6 +593,10 @@ def bg_menu(title: str, path: str, hwnd: int | None = None) -> str:
     it is a prefix of, or contained in, the caption (case-insensitive).
     """
     wid, wtitle = _resolve_window(hwnd, title)
+    if not path.strip():
+        raise ValueError("path is empty")
+    if _dry_run_enabled():
+        return _dry_run_result("bg_menu", title=wtitle, hwnd=wid, path=path)
     matched = background_mod.menu_command(wid, path)
     _audit("bg_menu", {"title": wtitle, "hwnd": wid, "path": path,
                        "matched": matched["matched"], "item_id": matched["item_id"]})
@@ -574,6 +616,10 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
     x, y are physical desktop coordinates; default to the window's center.
     """
     wid, wtitle = _resolve_window(hwnd, title)
+    if _dry_run_enabled():
+        return _dry_run_result("bg_scroll", title=wtitle, hwnd=wid,
+                               screen=[x, y] if x is not None and y is not None else None,
+                               amount=amount)
     posted = background_mod.scroll(wid, amount, x, y)
     sx, sy = posted["screen"]
     cx, cy = posted["client"]
@@ -594,6 +640,10 @@ def mouse_down(button: str = "left", x: int | None = None, y: int | None = None)
         raise ValueError("x and y must be given together")
     if x is not None:
         _check_bounds(x, y)
+    if _dry_run_enabled():
+        return _dry_run_result("mouse_down", button=button,
+                               cursor=[x, y] if x is not None else None)
+    if x is not None:
         user32.SetCursorPos(int(x), int(y))
         time.sleep(0.03)
     down, _up = _BUTTON_FLAGS[button]
@@ -613,6 +663,10 @@ def mouse_up(button: str = "left", x: int | None = None, y: int | None = None) -
         raise ValueError("x and y must be given together")
     if x is not None:
         _check_bounds(x, y)
+    if _dry_run_enabled():
+        return _dry_run_result("mouse_up", button=button,
+                               cursor=[x, y] if x is not None else None)
+    if x is not None:
         user32.SetCursorPos(int(x), int(y))
         time.sleep(0.03)
     _down, up = _BUTTON_FLAGS[button]
@@ -661,6 +715,11 @@ def click(
             raise ValueError(f"modifier must be ctrl/alt/shift/win, got {token!r}")
         mods.append(vk)
     _check_bounds(x, y)
+    if _dry_run_enabled():
+        return _dry_run_result(
+            "click", x=int(x), y=int(y), button=button, double=double,
+            count=count, modifiers=[m for m in (modifiers or [])], interval=interval,
+        )
     down, up = _BUTTON_FLAGS[button]
     user32.SetCursorPos(int(x), int(y))
     time.sleep(0.03)
@@ -690,6 +749,8 @@ def click(
 def move(x: int, y: int) -> str:
     """Move the cursor to (x, y) without clicking."""
     _check_bounds(x, y)
+    if _dry_run_enabled():
+        return _dry_run_result("move", x=int(x), y=int(y))
     user32.SetCursorPos(int(x), int(y))
     return f"moved to ({x}, {y})"
 
@@ -702,6 +763,8 @@ def scroll(x: int, y: int, amount: int) -> str:
     (e.g. -3 scrolls three ticks down).
     """
     _check_bounds(x, y)
+    if _dry_run_enabled():
+        return _dry_run_result("scroll", x=int(x), y=int(y), amount=amount)
     wheel_at(x, y, amount)
     _audit("scroll", {"x": x, "y": y, "amount": amount})
     return f"scrolled {amount} ticks at ({x}, {y})"
@@ -713,6 +776,8 @@ def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12) -> str:
     _check_bounds(x1, y1)
     _check_bounds(x2, y2)
     steps = max(2, min(int(steps), 100))
+    if _dry_run_enabled():
+        return _dry_run_result("drag", **{"from": [x1, y1], "to": [x2, y2], "steps": steps})
     user32.SetCursorPos(int(x1), int(y1))
     time.sleep(0.05)
     _mouse_event(MOUSEEVENTF_LEFTDOWN)
@@ -746,7 +811,18 @@ def type_text(
     """
     if not text:
         raise ValueError("text is empty")
-    ctx = _input_target(hwnd, window, focus)
+    dry = _dry_run_enabled()
+    ctx = _input_context(hwnd, window, focus, dry)
+    if dry:
+        _audit(
+            "type_text",
+            {**_text_payload(text), "target_hwnd": ctx["target_hwnd"],
+             "foreground_hwnd": ctx["foreground_hwnd"], "enter": enter, "dry_run": True},
+        )
+        return _input_result(
+            ctx, {"ok": True, "dry_run": True, "chars": len(text), "enter": enter,
+                  "focus_requested": focus}
+        )
     input_type_text(text, 0.015)
     if enter:
         input_press_enter()
@@ -779,7 +855,17 @@ def press_key(
     wrong window is visible instead of silent.
     """
     inputs = _combo_inputs(keys)
-    ctx = _input_target(hwnd, window, focus)
+    dry = _dry_run_enabled()
+    ctx = _input_context(hwnd, window, focus, dry)
+    if dry:
+        _audit(
+            "press_key",
+            {"keys": keys, "target_hwnd": ctx["target_hwnd"],
+             "foreground_hwnd": ctx["foreground_hwnd"], "dry_run": True},
+        )
+        return _input_result(
+            ctx, {"ok": True, "dry_run": True, "keys": keys, "focus_requested": focus}
+        )
     _send(inputs)
     _audit(
         "press_key",
@@ -814,6 +900,45 @@ def send_keys(
     if len(keys) > 200:
         raise ValueError("keys accepts at most 200 steps")
     interval = max(0.0, min(float(interval), 1.0))
+    dry = _dry_run_enabled()
+    if dry:
+        ctx = _input_context(hwnd, window, focus, True)
+
+        def _dry_failure(step: int, token: str, exc: Exception) -> str:
+            _audit(
+                "send_keys",
+                {"steps": len(keys), "failed_step": step, "key": token,
+                 "target_hwnd": ctx["target_hwnd"], "executed": step - 1,
+                 "dry_run": True},
+            )
+            return _input_result(
+                ctx,
+                {"ok": False, "dry_run": True, "step": step, "key": token,
+                 "error": f"{type(exc).__name__}: {exc}", "executed": step - 1},
+            )
+
+        for step, raw in enumerate(keys, 1):
+            token = str(raw)
+            try:
+                if not token.strip():
+                    raise ValueError("empty step")
+                if token.startswith("text:"):
+                    if not token[5:]:
+                        raise ValueError("text is empty")
+                elif "+" in token or _is_key_token(token):
+                    _combo_inputs(token)
+            except Exception as exc:
+                return _dry_failure(step, token, exc)
+        _audit(
+            "send_keys",
+            {"steps": len(keys), "interval": interval, "target_hwnd": ctx["target_hwnd"],
+             "focus_requested": focus, "dry_run": True},
+        )
+        return _input_result(
+            ctx,
+            {"ok": True, "dry_run": True, "steps": len(keys), "interval": interval,
+             "focus_requested": focus},
+        )
     ctx = _input_target(hwnd, window, focus)
     executed = 0
     for step, raw in enumerate(keys, 1):
@@ -868,7 +993,19 @@ def hold(key: str, window: str = "", hwnd: int | None = None, focus: bool = True
     already = [p for p, vk in zip(parts, vks) if vk in _HELD_KEYS]
     if already:
         raise ValueError(f"already held: {', '.join(already)}; call release first")
-    ctx = _input_target(hwnd, window, focus)
+    dry = _dry_run_enabled()
+    ctx = _input_context(hwnd, window, focus, dry)
+    if dry:
+        _audit(
+            "hold",
+            {"key": key, "target_hwnd": ctx["target_hwnd"],
+             "held_keys": sorted(_HELD_KEYS.values()), "dry_run": True},
+        )
+        return _input_result(
+            ctx,
+            {"ok": True, "dry_run": True, "held": key,
+             "held_keys": sorted(_HELD_KEYS.values()), "focus_requested": focus},
+        )
     _send([_key(vk) for vk in vks])
     for part, vk in zip(parts, vks):
         _HELD_KEYS[vk] = part.strip().lower()
@@ -890,7 +1027,20 @@ def release(key: str, window: str = "", hwnd: int | None = None, focus: bool = T
     if not parts:
         raise ValueError(f"empty key combo: {key!r}")
     vks = [_resolve_key(p) for p in parts]
-    ctx = _input_target(hwnd, window, focus)
+    dry = _dry_run_enabled()
+    ctx = _input_context(hwnd, window, focus, dry)
+    if dry:
+        was_held = all(vk in _HELD_KEYS for vk in vks)
+        _audit(
+            "release",
+            {"key": key, "target_hwnd": ctx["target_hwnd"], "was_held": was_held,
+             "held_keys": sorted(_HELD_KEYS.values()), "dry_run": True},
+        )
+        return _input_result(
+            ctx,
+            {"ok": True, "dry_run": True, "released": key, "was_held": was_held,
+             "held_keys": sorted(_HELD_KEYS.values()), "focus_requested": focus},
+        )
     _send([_key(vk, up=True) for vk in reversed(vks)])
     was_held = all(vk in _HELD_KEYS for vk in vks)
     for vk in vks:
@@ -920,7 +1070,19 @@ def repeat(
     n = max(1, min(int(n), 200))
     interval = max(0.0, min(float(interval), 1.0))
     inputs = _combo_inputs(key)
-    ctx = _input_target(hwnd, window, focus)
+    dry = _dry_run_enabled()
+    ctx = _input_context(hwnd, window, focus, dry)
+    if dry:
+        _audit(
+            "repeat",
+            {"key": key, "n": n, "interval": interval,
+             "target_hwnd": ctx["target_hwnd"], "focus_requested": focus, "dry_run": True},
+        )
+        return _input_result(
+            ctx,
+            {"ok": True, "dry_run": True, "key": key, "repeats": n,
+             "interval": interval, "focus_requested": focus},
+        )
     executed = 0
     for step in range(1, n + 1):
         try:
@@ -970,6 +1132,8 @@ def clipboard_set(text: str) -> str:
     Retries three times when another process holds the clipboard open, then
     raises a readable error. The reply and audit log carry the length only.
     """
+    if _dry_run_enabled():
+        return _dry_run_result("clipboard_set", chars=len(text))
     count = clipboard_mod.set_text(text)
     _audit("clipboard_set", {"chars": count})
     return f"copied {count} characters"
@@ -1086,6 +1250,28 @@ def click_element(
     the top-3 candidates.
     """
     wid, wtitle = _resolve_window(hwnd, title)
+    if button not in _BUTTON_FLAGS:
+        raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    dry = _dry_run_enabled()
+    if dry:
+        found = uia_mod.find(wid, name, role=role, timeout=timeout)
+        if not found["found"]:
+            cands = ", ".join(
+                f"{c['name']!r} ({c['role']}, score={c['score']})" for c in found["candidates"]
+            )
+            raise ToolError(
+                f"no visible element matching {name!r} in {wtitle!r}"
+                + (f"; closest: {cands}" if cands else "")
+            )
+        element = found["element"]
+        center = element.get("center")
+        if not center:
+            raise ToolError(f"element {name!r} has no clickable bounding box")
+        return _dry_run_result(
+            "click_element", hwnd=wid, title=wtitle, name=element["name"],
+            role=element["role"], bbox=element["bbox"], center=center,
+            button=button, double=double, focus_requested=focus,
+        )
     if is_minimized(wid):
         show_window(wid, restore=True)
         time.sleep(0.25)
@@ -1270,6 +1456,9 @@ def focus_window(
     """Bring the window matching `title` (substring) or `hwnd` to the foreground.
     restore/maximize adjust the window state before focusing."""
     wid, wtitle = _resolve_window(hwnd, title)
+    if _dry_run_enabled():
+        return _dry_run_result("focus_window", title=wtitle, hwnd=wid,
+                               restore=restore, maximize=maximize)
     show_window(wid, restore=restore, maximize=maximize)
     ok = focus_only(wid)
     _audit("focus_window", {"title": wtitle, "hwnd": wid, "ok": bool(ok)})
@@ -1292,6 +1481,9 @@ def set_window_rect(
     dexter_act() captures it.
     """
     wid, wtitle = _resolve_window(hwnd, title)
+    if _dry_run_enabled():
+        return _dry_run_result("set_window_rect", title=wtitle, hwnd=wid,
+                               rect=[x, y, width, height])
     # A maximized window ignores SetWindowPos sizes, and the restore animation
     # overrides an immediate SetWindowPos: un-maximize and let it settle first.
     if is_maximized(wid):
@@ -1316,6 +1508,9 @@ def minimize_window(title: str = "", hwnd: int | None = None) -> str:
     """Minimize a window; it stays alive and can be restored with
     set_window_state(..., "normal") or focus_window(restore=True)."""
     wid, wtitle = _resolve_window(hwnd, title)
+    if _dry_run_enabled():
+        return _dry_run_result("minimize_window", title=wtitle, hwnd=wid,
+                               requested="minimized")
     window_set_state(wid, "minimized")
     time.sleep(0.15)
     state = window_state(wid)
@@ -1337,6 +1532,9 @@ def set_window_state(
     if state not in ("normal", "minimized", "maximized"):
         raise ValueError("state must be normal, minimized or maximized")
     wid, wtitle = _resolve_window(hwnd, title)
+    if _dry_run_enabled():
+        return _dry_run_result("set_window_state", title=wtitle, hwnd=wid,
+                               requested=state)
     window_set_state(wid, state)
     time.sleep(0.2)
     actual = window_state(wid)
@@ -1367,6 +1565,10 @@ def move_to_monitor(
         raise ValueError(f"monitor index {index} out of range; available 0..{len(mons) - 1}")
     target = mons[index]
     wl, wt, wr, wb = target["work_area"]
+    if _dry_run_enabled():
+        return _dry_run_result("move_to_monitor", title=wtitle, hwnd=wid,
+                               monitor=index, device=target["device"],
+                               work_area=target["work_area"])
     if is_maximized(wid) or is_minimized(wid):
         # SW_RESTORE would return a minimized-then-maximized window to
         # maximized; force a real normal state before SetWindowPos.
@@ -1429,6 +1631,9 @@ def close_window(
     if owner in _CRITICAL_PROCESSES:
         raise ValueError(f"refusing to close system process {owner!r} (pid={pid})")
     timeout = max(0.2, min(float(timeout), 30.0))
+    if _dry_run_enabled():
+        return _dry_run_result("close_window", title=wtitle, hwnd=wid, pid=pid,
+                               process=owner, force=force, timeout=timeout)
     posted = post_close(wid)
     closed, waited, _timed_out = poll_until(
         lambda: not user32.IsWindow(wid), timeout, 0.05
@@ -1495,6 +1700,7 @@ def system_info() -> str:
             "cursor": [cx, cy],
             "dpi_awareness": process_awareness(),
             "elevated": is_elevated(),
+            "dry_run": _dry_run_enabled(),
         },
         indent=2,
     )
@@ -1739,13 +1945,17 @@ def window(
         return json.dumps(data, ensure_ascii=False)
     if action in ("activate_tab", "tab_activate"):
         browser, _ = _resolve_window(hwnd, title)
+        dry = _dry_run_enabled()
+        kwargs = {"dry_run": True} if dry else {}
         data = chrome_tab_activate(
             browser,
             index=index if not tab_title else None,
             tab_title=tab_title,
+            **kwargs,
         )
         _audit("tab_activate", {"browser_hwnd": browser, "hwnd": data["hwnd"],
-                                "title": data["title"], "foreground": data["foreground"]})
+                                "title": data["title"], "foreground": data["foreground"],
+                                "dry_run": bool(data.get("dry_run"))})
         return json.dumps(data, ensure_ascii=False)
     raise ValueError(
         "action must be list, focus, rect, state, close, to_monitor, tabs or activate_tab"
@@ -1851,6 +2061,19 @@ def dexter_act(
     target_hwnd = None
     if window or hwnd is not None:
         target_hwnd, _target_title = _resolve_window(hwnd, window)
+
+    if _dry_run_enabled():
+        _audit(
+            "dexter_act",
+            {"instruction": instruction, "window": window, "hwnd": target_hwnd,
+             "dry_run": True, "skipped": "WINCONTROL_DRY_RUN"},
+        )
+        return json.dumps(
+            {"dry_run": True, "action": "dexter_act", "instruction": instruction,
+             "window": window, "hwnd": target_hwnd,
+             "note": "WINCONTROL_DRY_RUN=1; Dexter was not invoked"},
+            ensure_ascii=False,
+        )
 
     if not os.path.exists(DEXTER_PYTHON) or not os.path.exists(DEXTER_DRIVER):
         raise ToolError(f"Dexter-1 driver/venv not found under {DEXTER_SERVER_DIR}")

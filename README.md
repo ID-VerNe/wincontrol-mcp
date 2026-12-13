@@ -135,9 +135,12 @@ wincontrol_mcp/
 | `WINCONTROL_DEXTER_HOST` / `_PORT` | 服务地址 | `127.0.0.1` / `8765` |
 | `WINCONTROL_AUDIT_TEXT` | `full` 时审计日志记录 `type_text` 原文 | 脱敏（len + 首尾字符） |
 | `WINCONTROL_AUDIT_MAX_MB` | `actions.log` 轮转阈值，保留 3 份备份 | `5` |
+| `WINCONTROL_DRY_RUN` | `1/true/yes/on` 时所有变更动作只审计、不执行 | 关闭 |
 | `WINCONTROL_DEXTER_DEVICE` | 推理设备 | `cuda:0` |
 | `WINCONTROL_DEXTER_AUTOSTART` | 未监听时自动拉起（`0` 关闭） | `1` |
 | `WINCONTROL_DEXTER_IDLE_STOP` | 空闲多少秒停服（`0` 不停） | `600` |
+
+`WINCONTROL_DRY_RUN=1` 是全局演练开关：`mouse`、`keys`、`type_text`、`clipboard set`、`background`、`ui click`、`window focus/rect/state/close/to_monitor/activate_tab`、`dexter_act` 都只做参数与目标校验，返回 `{"dry_run": true, ...}`，并在 `actions.log` 写入带 `dry_run: true` 的记录；不会移动鼠标、注入按键、改剪贴板或切换窗口。`screenshot`、`ui tree/find`、`window list/tabs` 等只读动作照常执行。`system_info().dry_run` 可确认当前状态。
 
 ## 测试
 

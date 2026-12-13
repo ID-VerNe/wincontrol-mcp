@@ -112,7 +112,10 @@ def main() -> int:
         send({"jsonrpc": "2.0", "id": 7, "method": "tools/call",
               "params": {"name": "system_info", "arguments": {}}})
         resp = recv()
-        print(f"server alive after error: {resp['result']['content'][0]['text']}")
+        info_text = resp["result"]["content"][0]["text"]
+        if '"dry_run"' not in info_text:
+            raise RuntimeError("system_info did not expose the dry_run flag")
+        print(f"server alive after error: {info_text}")
 
         print("selftest passed")
         return 0

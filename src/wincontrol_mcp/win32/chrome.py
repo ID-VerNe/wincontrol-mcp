@@ -181,6 +181,7 @@ def tab_activate(
     browser_hwnd: int,
     index: int | None = None,
     tab_title: str = "",
+    dry_run: bool = False,
 ) -> dict:
     """Activate a tab by zero-based index or title."""
     data = tab_list(browser_hwnd)
@@ -202,6 +203,17 @@ def tab_activate(
         target = tabs[index]
     else:
         raise ValueError("pass index or tab_title")
+
+    if dry_run:
+        return {
+            "dry_run": True,
+            "activated": False,
+            "would_activate": True,
+            "hwnd": target["hwnd"],
+            "index": target["index"],
+            "title": target["title"],
+            "foreground": False,
+        }
 
     hwnd = target["hwnd"]
     show_window(hwnd, restore=True)

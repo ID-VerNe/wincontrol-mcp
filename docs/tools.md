@@ -6,6 +6,12 @@
 
 窗口类参数统一为 `title`（标题子串）或 `hwnd`（二选一）；长链路优先传 `hwnd`，避免标题随页面变化。所有坐标、`bbox`、`rect` 都是**虚拟桌面物理像素**。
 
+### 全局演练：`WINCONTROL_DRY_RUN`
+
+设置 `WINCONTROL_DRY_RUN=1`（也接受 `true/yes/on`）后，所有会产生输入或改变窗口状态的动作都只校验参数和目标，返回 `{"dry_run": true, "action": "...", ...}`，并在 `actions.log` 记录 `dry_run: true`，不会真的点击、输入、改剪贴板、聚焦/移动/关闭窗口或启动 Dexter。
+
+覆盖：`mouse` 全部动作、`keys` 全部动作、`type_text`、`clipboard action="set"`、`background`、`ui action="click"`、`window` 的 `focus/rect/state/close/to_monitor/activate_tab`、`dexter_act`。只读动作（`screenshot`、`image_diff`、`ui tree/find`、`window list/tabs`、`wait`）不受影响。`system_info().dry_run` 显示当前是否为演练模式；`dexter_act(dry_run=True)` 只模拟模型计划，与此环境变量独立。
+
 ## 截图与视觉
 
 ### screenshot

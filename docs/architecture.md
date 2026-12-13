@@ -51,7 +51,8 @@
 1. 宿主通过 stdio 发 `tools/call`。
 2. `@server.tool()` 包装的函数执行参数校验；异常经 `@safe` 转成 `ToolError`（保留消息、避免 SDK 打完整 traceback）。
 3. 变更类工具写一条 `actions.log`：UTC 毫秒时间戳 + 工具名 + 参数/结果摘要。
-4. Win32 调用是同步的；`SendInput`/`mouse_event` 在调用线程执行。
+4. `WINCONTROL_DRY_RUN=1` 时，变更类工具在参数/目标校验后、真正调用 Win32 前返回 `{dry_run: true, ...}`，并写带 `dry_run: true` 的审计；只读工具不受影响。
+5. Win32 调用是同步的；`SendInput`/`mouse_event` 在调用线程执行。
 
 ### CLI
 
