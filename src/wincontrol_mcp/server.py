@@ -89,6 +89,7 @@ from wincontrol_mcp.win32.structures import (
     user32,
 )
 from wincontrol_mcp.win32.window import (
+    dpi_scale,
     extended_frame_rect,
     find_window,
     focus_only,
@@ -661,6 +662,11 @@ def dexter_act(
     press_enter: bool = False,
     max_seconds: float = 30.0,
     hwnd: int | None = None,
+    anchor: str = "auto",
+    dry_run: bool = False,
+    move_cursor: bool = True,
+    restore_cursor: bool = True,
+    fail_fast_steps: int = 8,
 ) -> str:
     """Let the local Dexter-1 0.8B VLA model locate and click for you.
 
@@ -672,18 +678,28 @@ def dexter_act(
     press_key/type_text.
 
     Capture region: `window` (title substring) or `hwnd` focuses that window
-    and captures a 1280x800 box anchored at its top-left; explicit x/y/width/
+    and captures a 1280x800 box over it. `anchor` picks where the box sits:
+    "topleft" (old behaviour), "center", or "auto" (default: center when the
+    window is larger than the box, otherwise top-left). Explicit x/y/width/
     height captures a 1280x800 box centered on that area; otherwise the
     primary screen's top-left. The box may sit on any monitor (negative
     coordinates too) and is always slid back inside the virtual desktop.
-    The served 1280x800 size passes the Dexter server's fit_view untouched,
-    so the reported capture is exactly what the model saw. If the window is
-    bigger than the box and the target lies outside it, pass x/y/width/
-    height around the target instead.
+
+    dry_run=True returns the model's planned target(s) without clicking.
+    move_cursor=False clicks without leaving the physical cursor at the
+    target. restore_cursor=True (default) puts the cursor back where it
+    started when the run fails, times out or is aborted. fail_fast_steps=N
+    aborts after N consecutive "impossible"/"none" steps instead of burning
+    all of max_seconds; the result then carries an error plus the capture,
+    window_rect and window_scale to explain where the target probably was.
     type_after / press_enter type text after the click.
     """
     area = (x, y, width, height)
     max_seconds = max(5.0, min(float(max_seconds), 120.0))
+    anchor = (anchor or "auto").strip().lower()
+    if anchor not in ("auto", "topleft", "center"):
+        raise ValueError("anchor must be 'auto', 'topleft' or 'center'")
+    fail_fast_steps = max(1, min(int(fail_fast_steps), 60))
     if window and any(v is not None for v in area):
         raise ValueError("pass either window= or x/y/width/height, not both")
     if hwnd is not None and any(v is not None for v in area):
@@ -722,7 +738,7 @@ def dexter_act(
             # capture or the model sees the desktop behind it.
             show_window(wid, restore=True)
             time.sleep(0.35)
-        left, top, _right, _bottom = extended_frame_rect(wid)
+        left, top, right, bottom = extended_frame_rect(wid)
         if not focus_only(wid):
             time.sleep(0.1)
             if not focus_only(wid):
@@ -731,10 +747,15 @@ def dexter_act(
                     "refused); click the window once or focus it manually, then retry"
                 )
         time.sleep(0.25)
-        # Anchor at the window's top-left (menus/tabs/toolbars live there) and
-        # slide the box back onto the desktop. Works on any monitor: the
-        # served-size capture passes fit_view unchanged wherever it sits.
-        cx, cy = _place(left, top)
+        # A 1280x800 box on the window's top-left misses everything below
+        # y=800 on a maximized 1440p screen. Centre it whenever the window is
+        # bigger than the box; "topleft" keeps the old menu/tab behaviour.
+        win_w, win_h = right - left, bottom - top
+        use_center = anchor == "center" or (anchor == "auto" and (win_w > w or win_h > h))
+        if use_center:
+            cx, cy = _place(left + (win_w - w) // 2, top + (win_h - h) // 2)
+        else:
+            cx, cy = _place(left, top)
     elif all(v is not None for v in (x, y, width, height)):
         # Center the served-size box on the requested area, then clip.
         cx, cy = _place(int(x) + (int(width) - w) // 2, int(y) + (int(height) - h) // 2)
@@ -761,6 +782,7 @@ def dexter_act(
         "--wanted", f"{w}x{h}",
         "--capture-x", str(cx), "--capture-y", str(cy),
         "--max-seconds", str(max_seconds),
+        "--fail-fast-steps", str(fail_fast_steps),
         "--out", prefix,
     ]
     if cursor_x is not None and cursor_y is not None:
@@ -769,6 +791,12 @@ def dexter_act(
         argv += ["--type-after", type_after]
     if press_enter:
         argv.append("--press-enter")
+    if dry_run:
+        argv.append("--dry-run")
+    if not move_cursor:
+        argv.append("--hold-cursor")
+    start_cursor = input_cursor_pos()
+    result = None
     try:
         # The driver's warmup waits up to 180s on the websocket; leave room for
         # that plus the gesture loop, or the parent kills a healthy run.
@@ -785,13 +813,18 @@ def dexter_act(
             )
         except subprocess.TimeoutExpired:
             raise ToolError(f"Dexter-1 did not finish within {subprocess_timeout}s")
-        result = None
         for line in (proc.stdout or "").splitlines():
             if line.startswith("RESULT_JSON "):
                 result = json.loads(line[len("RESULT_JSON "):])
         if result is None:
             tail = (proc.stderr or proc.stdout or "")[-400:]
             raise ToolError(f"dexter_driver exited {proc.returncode} without RESULT_JSON: {tail}")
+        payload = dict(result)
+        if target_hwnd is not None:
+            payload["window_rect"] = list(extended_frame_rect(target_hwnd))
+            payload["window_scale"] = dpi_scale(target_hwnd)
+            payload["anchor"] = "center" if use_center else "topleft"
+        payload["dry_run"] = bool(dry_run)
         _audit(
             "dexter_act",
             {
@@ -801,10 +834,19 @@ def dexter_act(
                 "capture": [cx, cy, w, h],
                 "executed": result.get("executed"),
                 "finished": result.get("finished"),
+                "aborted": result.get("aborted"),
+                "dry_run": dry_run,
             },
         )
-        return json.dumps(result, ensure_ascii=False)
+        return json.dumps(payload, ensure_ascii=False)
     finally:
+        # A failed/timeout/aborted run used to leave the cursor wherever the
+        # model last swept it. Put it back where the call started.
+        if restore_cursor and not dry_run and not (result and result.get("finished")):
+            try:
+                user32.SetCursorPos(int(start_cursor[0]), int(start_cursor[1]))
+            except Exception:
+                pass
         # The idle countdown starts when the last call FINISHES, so a long
         # gesture never counts against the 10 minutes.
         _dexter_touch()

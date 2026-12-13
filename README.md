@@ -95,6 +95,8 @@ wincontrol_mcp/
 - 所有坐标、`rect`、`capture` 都是**物理像素**（进程是 per-monitor v2 aware）。`window_list` 的 `rect_logical` 是同一矩形在 96-DPI 逻辑空间的值，供 DPI-unaware 工具对照，不要拿它去点。
 - `window_list` 按 z 序返回 `hwnd / state / rect / siblings`。Chrome 每个 tab 一个顶层窗口，同 `(pid, rect, class)` 只保留最前一条，其余放进 `siblings`。
 - 窗口类工具都接受 `hwnd=` 或 `title=`（二选一）；`hwnd` 不随标签页标题变化，长链路优先用它，用 `hwnd` 时 `title` 传空串。
+- `dexter_act` 的 1280×800 捕获框默认 `anchor="auto"`：窗口大于捕获框时居中，否则贴左上角。窗口在 1440p 上最大化时，贴左上角的框只到 y=800，目标在更下方就会全程 `impossible`。
+- `dexter_act` 连续 N 步（默认 8）`impossible`/`none` 会立即中止并返回 `aborted="target_outside_capture"`、`capture`、`window_rect`、`window_scale`，不再烧满 `max_seconds`，也不会在失败阶段扫动物理光标；失败/超时默认把光标放回调用起点（`restore_cursor=True`）。
 
 ## Dexter-1 接入
 

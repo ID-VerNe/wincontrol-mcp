@@ -42,17 +42,24 @@ PrintWindow(`PW_RENDERFULLCONTENT`) 离屏渲染，窗口被遮挡也能截，�
 ### dexter_act（默认点击入口）
 
 ```text
-dexter_act(instruction, window?, x?, y?, width?, height?,
-           cursor_x?, cursor_y?, type_after?, press_enter=False, max_seconds=30)
+dexter_act(instruction, window?, x?, y?, width?, height?, hwnd?,
+           cursor_x?, cursor_y?, type_after?, press_enter=False, max_seconds=30,
+           anchor="auto", dry_run=False, move_cursor=True,
+           restore_cursor=True, fail_fast_steps=8)
 ```
 
 - `instruction`：一句鼠标指令，引用屏幕上的字面文字，如 `Click the 文件(F) menu item.`
-- `window`：标题子串；先聚焦，再从窗口左上角截 1280×800
+- `window`：标题子串；先聚焦，再截 1280×800。`hwnd` 等价且不随标签页标题变化
+- `anchor`：`auto`（默认，窗口大于捕获框时居中，否则左上角）/ `topleft` / `center`
 - `x/y/width/height`：把 1280×800 捕获框居中到该区域；四值必须成组
-- `window` 与区域参数互斥
+- `window`/`hwnd` 与区域参数互斥
 - `max_seconds`：5–120，默认 30
+- `dry_run=True`：只返回模型计划的 `planned` 目标，不点击、不移动光标
+- `move_cursor=False`：点击后立刻把物理光标放回原处（`executed` 照常记录）
+- `restore_cursor=True`：失败/超时/中止时把光标放回调用起点
+- `fail_fast_steps=N`：连续 N 步 `impossible`/`none` 就中止，不烧满 `max_seconds`；此时 `aborted="target_outside_capture"`，`error` 提示改用区域参数或 `anchor="center"`
 - `type_after` / `press_enter`：点击成功后输入文本 / 回车
-- 返回 driver 的 `RESULT_JSON`：`capture`、`executed`（每个手势及坐标）、`finished`、前后截图路径
+- 返回 driver 的 `RESULT_JSON`：`capture`、`window_rect`、`window_scale`、`anchor`、`planned`、`executed`、`finished`、`aborted`、`error`、前后截图路径
 
 ### click
 

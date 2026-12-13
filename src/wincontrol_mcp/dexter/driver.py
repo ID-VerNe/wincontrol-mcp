@@ -122,6 +122,28 @@ def norm_of(point: tuple[int, int], rect: thin.Rect) -> tuple[float, float]:
     return x, y
 
 
+BLOCKED_STATUSES = {"impossible", "none"}
+
+
+def is_blocked(status: str) -> bool:
+    """The model cannot see the target; its action rows are guesses."""
+    return (status or "").strip().lower() in BLOCKED_STATUSES
+
+
+def click_keep(x: int, y: int, right: bool = False) -> None:
+    """Click without leaving the physical cursor at the target."""
+    before = cursor_pos()
+    click_at(x, y, right=right)
+    user32.SetCursorPos(before[0], before[1])
+
+
+def wheel_keep(x: int, y: int, value: float) -> None:
+    """Scroll without leaving the physical cursor at the target."""
+    before = cursor_pos()
+    wheel_at(x, y, value)
+    user32.SetCursorPos(before[0], before[1])
+
+
 class Client:
     def __init__(self, ws):
         self.ws = ws
@@ -191,6 +213,12 @@ def main() -> int:
     parser.add_argument("--fps", type=float, default=20.0)
     parser.add_argument("--type-after", default=None, help="type this text after a click")
     parser.add_argument("--press-enter", action="store_true")
+    parser.add_argument("--fail-fast-steps", type=int, default=8,
+                        help="abort after N consecutive impossible/none steps")
+    parser.add_argument("--dry-run", action="store_true",
+                        help="return the model's planned targets without executing")
+    parser.add_argument("--hold-cursor", action="store_true",
+                        help="restore the physical cursor after each gesture")
     args = parser.parse_args()
 
     enable_dpi_awareness()
@@ -264,6 +292,9 @@ def main() -> int:
     sent = 0
     inference: list[float] = []
     statuses: list[str] = []
+    planned: list[dict] = []
+    abort_reason: str | None = None
+    consecutive_blocked = 0
     try:
         client.send(thin.ConfigMessage("0.1.0", thin.Platform.LINUX))
         server_config = recv_until(client, (thin.ServerConfigMessage,))[0]
@@ -302,7 +333,11 @@ def main() -> int:
         started = time.perf_counter()
         next_frame = started
         finished = False
-        while time.perf_counter() - started < args.max_seconds and not finished:
+        while (
+            time.perf_counter() - started < args.max_seconds
+            and not finished
+            and abort_reason is None
+        ):
             if receiver.closed and receiver.messages.empty():
                 print(f"RESULT_JSON {json.dumps({'error': 'dexter websocket closed while waiting for actions'})}")
                 return 2
@@ -325,35 +360,80 @@ def main() -> int:
                 elif isinstance(message, thin.ActionsMessage):
                     actions_seen += 1
                     inference.append(message.inference_ms)
-                    if message.step_status:
-                        statuses.append(message.step_status.value)
+                    step_status = message.step_status.value if message.step_status else ""
+                    if step_status:
+                        statuses.append(step_status)
+                    blocked = is_blocked(step_status)
                     clicked = False
                     for r, row in enumerate(message.rows):
                         x, y, left, right, scroll = row
                         sx = round(capture.x + max(0.0, min(1.0, x)) * capture.w)
                         sy = round(capture.y + max(0.0, min(1.0, y)) * capture.h)
                         if left >= 0.5:
-                            click_at(sx, sy)
-                            executed.append({"gesture": "left_click", "row": r, "x": sx, "y": sy})
-                            clicked = True
+                            gesture = "left_click"
                         elif right >= 0.5:
-                            click_at(sx, sy, right=True)
-                            executed.append({"gesture": "right_click", "row": r, "x": sx, "y": sy})
-                            clicked = True
+                            gesture = "right_click"
                         elif abs(scroll) >= 0.5:
-                            wheel_at(sx, sy, scroll)
-                            executed.append({"gesture": "scroll", "row": r, "x": sx, "y": sy, "value": scroll})
+                            gesture = "scroll"
+                        else:
+                            gesture = "move"
+                        if args.dry_run:
+                            planned.append({
+                                "gesture": gesture,
+                                "row": r,
+                                "x": sx,
+                                "y": sy,
+                                "value": scroll if gesture == "scroll" else None,
+                            })
+                            continue
+                        if blocked:
+                            # impossible/none means the model never saw the
+                            # target; its rows are noise, so keep the real
+                            # cursor still instead of sweeping the screen.
+                            continue
+                        if gesture == "left_click":
+                            if args.hold_cursor:
+                                click_keep(sx, sy)
+                            else:
+                                click_at(sx, sy)
+                            executed.append({"gesture": gesture, "row": r, "x": sx, "y": sy})
+                            clicked = True
+                        elif gesture == "right_click":
+                            if args.hold_cursor:
+                                click_keep(sx, sy, right=True)
+                            else:
+                                click_at(sx, sy, right=True)
+                            executed.append({"gesture": gesture, "row": r, "x": sx, "y": sy})
+                            clicked = True
+                        elif gesture == "scroll":
+                            if args.hold_cursor:
+                                wheel_keep(sx, sy, scroll)
+                            else:
+                                wheel_at(sx, sy, scroll)
+                            executed.append({"gesture": gesture, "row": r, "x": sx, "y": sy,
+                                             "value": scroll})
                             clicked = True
                         else:
-                            inside = capture.x <= sx < capture.x + capture.w and capture.y <= sy < capture.y + capture.h
-                            if inside:
+                            inside = (capture.x <= sx < capture.x + capture.w
+                                      and capture.y <= sy < capture.y + capture.h)
+                            if inside and not args.hold_cursor:
                                 user32.SetCursorPos(int(sx), int(sy))
                                 executed.append({"gesture": "move", "row": r, "x": sx, "y": sy})
+                    if args.dry_run:
+                        finished = True
+                        break
                     if clicked:
                         finished = True
                         break
+                    if blocked:
+                        consecutive_blocked += 1
+                        if consecutive_blocked >= max(1, args.fail_fast_steps):
+                            abort_reason = "target_outside_capture"
+                            break
+                    else:
+                        consecutive_blocked = 0
 
-        if finished:
+        if finished and not args.dry_run:
             if args.type_after:
                 time.sleep(0.4)
                 type_text(args.type_after)
@@ -385,12 +465,31 @@ def main() -> int:
             "inference_ms": inference,
             "statuses": statuses,
             "finished": finished,
+            "dry_run": bool(args.dry_run),
+            "planned": planned,
+            "aborted": abort_reason,
+            "consecutive_blocked": consecutive_blocked,
             "elapsed_s": round(time.perf_counter() - started, 2),
             "before": shot_before,
             "after": shot_after,
         }
+        if abort_reason:
+            last = statuses[-1] if statuses else "none"
+            result["error"] = (
+                f"target not found in the {capture.w}x{capture.h} capture box: "
+                f"{consecutive_blocked} consecutive steps returned {last!r}; the target is "
+                "probably outside the box - pass x/y/width/height around it, or use "
+                "anchor='center'"
+            )
+        elif not finished:
+            result["error"] = (
+                f"no click within max_seconds={args.max_seconds}; the target may be outside "
+                "the capture box"
+            )
         print("RESULT_JSON " + json.dumps(result))
-        return 0 if any(e["gesture"] in ("left_click", "right_click", "scroll") for e in executed) else 3
+        return 0 if args.dry_run or any(
+            e["gesture"] in ("left_click", "right_click", "scroll") for e in executed
+        ) else 3
     finally:
         try:
             ws.close()
