@@ -5,6 +5,7 @@ Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 
 - **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮；**视觉目标不要让 agent 自己算坐标**
 - **12 个精简工具**：变化检测、UIA、窗口、鼠标、键盘、剪贴板、等待、后台输入都按动作合并，避免几十个碎片工具占上下文
 - **后台操作**：`background(action="click|menu|scroll")` 不抢前台、不动物理光标（覆盖有限，见文档）
+- **后台 UIA 模式**：`ui(action="invoke|expand|collapse|select|set_value")` 走 Invoke / ExpandCollapse / SelectionItem / Value 模式，不聚焦、不动光标，用户正在用机时也能驱动后台窗口；`ui(action="click")` 前台被锁时自动降级到这些模式
 - **Chromium tab**：`window(action="tabs")` 列出 Chrome/Edge 标签页，`window(action="activate_tab")` 按 index 或标题切换
 - **两种入口**：stdio MCP server，或同能力的 CLI（适合不能注册本地 MCP 的宿主）
 
@@ -92,7 +93,7 @@ wincontrol_mcp/
 | `image_diff` | 两张图逐像素比较，返回 changed_ratio、变化并集 bbox |
 | `window` | `action="list|focus|rect|state|close|to_monitor|tabs|activate_tab"`：枚举、前台、摆放、最小化/最大化、关闭、跨屏移动；`tabs`/`activate_tab` 仅 Chromium |
 | `wait` | `action="open|closed|title"`：等窗口出现、关闭或标题变化，替代固定 sleep |
-| `ui` | `action="tree|find|click"`：UIA 查树、按可访问名定位、物理点击 |
+| `ui` | `action="tree|find|click|invoke|expand|collapse|select|set_value"`：UIA 查树、按可访问名定位；`click` 能前台就物理点击、前台被锁则降级模式操作；其余 action 纯 UIA 模式，后台窗口可用 |
 | `mouse` | `action="click|move|down|up|scroll|drag"`：鼠标全操作；click 支持 modifiers/count/interval |
 | `keys` | `action="press|send|hold|release|repeat"`：组合键、键序列、按住/释放、重复 |
 | `type_text` | Unicode 文本输入（CJK/emoji 安全），`enter=True` 可回车 |
@@ -112,6 +113,7 @@ wincontrol_mcp/
 - `dexter_act` 连续 N 步（默认 8）`impossible`/`none` 会立即中止并返回 `aborted="target_outside_capture"`、`capture`、`window_rect`、`window_scale`，不再烧满 `max_seconds`，也不会在失败阶段扫动物理光标；失败/超时默认把光标放回调用起点（`restore_cursor=True`）。
 - `keys` / `type_text` 也接受 `window=` 或 `hwnd=`，返回 `target_hwnd` 与注入前后的 `foreground_hwnd/title`；`focus=True`（默认）切前台失败会直接报错，不盲发。Chrome 地址栏用 **F6**，`ctrl+l` 可能被页面脚本截走。
 - `ui(action="tree|find|click")` 走 Windows UIA，`bbox`/`center` 都是物理像素。Chromium 页面内容需 Chrome 以 `--force-renderer-accessibility` 启动；否则只暴露浏览器框架和 Document 名称。
+- 只有**可访问名 + UIA 模式**的目标适合后台操作：`ui(action="find")` 会列出每个控件的 `patterns`，`invoke/expand/collapse/select/set_value` 按模式驱动，不抢前台。纯视觉目标（截图里找到的东西）只能用 `dexter_act`，它必须有前台窗口。
 - `clipboard(action="get|set")` 只处理 CF_UNICODETEXT（中文/emoji 安全），审计只记字符数。`wait(action="open|closed|title")` 用轮询替代固定 `sleep`；`wait(action="title", foreground=True)` 适合捕获 Chrome tab 切换。
 - `screenshot(source="window")` 用 PrintWindow，被遮挡也能截、不抢前台；`screenshot(fingerprint=True)` 返回的 sha256 是**返回图**（降采样后）的 RGB 哈希。`image_diff` 接受绝对路径、`data:` URL 或原始 base64，要求两图尺寸一致。
 - `keys(action="send")` 把 `ctrl+a`、`enter`、`f6` 当按键，把 `hello`、URL 当文本；要输入带 `+` 的字面文本用 `text:a+b`。`keys(action="hold|release")` 可跨调用按住修饰键，服务端不会自动释放。

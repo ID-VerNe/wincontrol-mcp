@@ -10,7 +10,7 @@
 
 设置 `WINCONTROL_DRY_RUN=1`（也接受 `true/yes/on`）后，所有会产生输入或改变窗口状态的动作都只校验参数和目标，返回 `{"dry_run": true, "action": "...", ...}`，并在 `actions.log` 记录 `dry_run: true`，不会真的点击、输入、改剪贴板、聚焦/移动/关闭窗口或启动 Dexter。
 
-覆盖：`mouse` 全部动作、`keys` 全部动作、`type_text`、`clipboard action="set"`、`background`、`ui action="click"`、`window` 的 `focus/rect/state/close/to_monitor/activate_tab`、`dexter_act`。只读动作（`screenshot`、`image_diff`、`ui tree/find`、`window list/tabs`、`wait`）不受影响。`system_info().dry_run` 显示当前是否为演练模式；`dexter_act(dry_run=True)` 只模拟模型计划，与此环境变量独立。
+覆盖：`mouse` 全部动作、`keys` 全部动作、`type_text`、`clipboard action="set"`、`background`、`ui` 的 `click` 与 `invoke/expand/collapse/select/set_value`、`window` 的 `focus/rect/state/close/to_monitor/activate_tab`、`dexter_act`。只读动作（`screenshot`、`image_diff`、`ui tree/find`、`window list/tabs`、`wait`）不受影响。`system_info().dry_run` 显示当前是否为演练模式；`dexter_act(dry_run=True)` 只模拟模型计划，与此环境变量独立。
 
 ## 截图与视觉
 
@@ -95,14 +95,28 @@ wait(action, title?, hwnd?, state="visible", timeout=10,
 ```text
 ui(action, hwnd?, title?, name?, role?, depth=3, text_only=True,
    max_nodes=0, max_depth=8, timeout=0, button="left",
-   double=False, focus=True)
+   double=False, focus=True, mode="auto", value="")
 ```
 
 | action | 说明 |
 |---|---|
 | `tree` | 输出 UIA 树；`depth` / `text_only`；`max_nodes=0` 默认 400 |
-| `find` | 按 `name` / `role` 查找；返回 top-3 candidates；`max_nodes=0` 默认 2000 |
-| `click` | 找到元素后按 bbox 中心物理点击；`focus=True` 先切前台，失败不点击 |
+| `find` | 按 `name` / `role` 查找；返回 top-3 candidates，每个候选带 `patterns`（该控件真正支持的 UIA 模式）；`max_nodes=0` 默认 2000 |
+| `click` | 找到元素后激活它：能切前台时按 bbox 中心物理点击，前台被锁时降级为模式操作（见 `mode`）；失败不点击 |
+| `invoke` | `InvokePattern.Invoke()`，缺失时回退 `LegacyIAccessiblePattern.DoDefaultAction()`；不抢前台、不动鼠标 |
+| `expand` / `collapse` | `ExpandCollapsePattern`；已是目标状态时返回 `noop: true` |
+| `select` | `SelectionItemPattern.Select()`，用于下拉项 / 列表项 |
+| `set_value` | `ValuePattern.SetValue(value)`，写入后回读 `Value` |
+
+`click` 的 `mode`：
+
+| mode | 行为 |
+|---|---|
+| `auto`（默认） | 窗口能到前台 → 物理点击（自定义控件也支持）；`SetForegroundWindow` 被前台锁拒绝 → 降级 Invoke → LegacyIAccessible → SelectionItem，返回 `via` + `fallback: "pattern"` |
+| `mouse` | 只用物理鼠标；`focus=True` 且切不到前台时报错，`focus=False` 保留"按像素点下去"的旧语义 |
+| `pattern` | 只用 UIA 模式，永不聚焦、不动光标；只支持主键单击（右键/双击用 `mouse`） |
+
+`invoke` / `expand` / `collapse` / `select` / `set_value` 是**后台操作路径**：用户正在用机、窗口被判前台锁挡住时也能操作。返回值带 `via`（实际用到的 pattern）。控件不支持对应模式时直接报错，并列出它支持的 `patterns`。
 
 Chromium 页面内容需要 Chrome 以 `--force-renderer-accessibility` 启动。
 
