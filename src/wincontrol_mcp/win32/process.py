@@ -46,3 +46,17 @@ def process_image_path(pid: int) -> str:
         return buf.value
     finally:
         kernel32.CloseHandle(handle)
+
+
+def terminate_process(pid: int) -> bool:
+    """Terminate pid (used only by close_window(force=True))."""
+    PROCESS_TERMINATE = 0x0001
+    kernel32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateProcess.restype = wintypes.BOOL
+    handle = kernel32.OpenProcess(PROCESS_TERMINATE, False, pid)
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.TerminateProcess(handle, 1))
+    finally:
+        kernel32.CloseHandle(handle)

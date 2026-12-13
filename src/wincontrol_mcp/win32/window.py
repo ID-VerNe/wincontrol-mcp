@@ -22,11 +22,14 @@ from wincontrol_mcp.win32.structures import (
     SWP_NOZORDER,
     SWP_SHOWWINDOW,
     SW_MAXIMIZE,
+    SW_MINIMIZE,
     SW_RESTORE,
     SW_SHOW,
+    SW_SHOWNORMAL,
     VK_MENU,
     KEYEVENTF_KEYUP,
     WNDENUMPROC,
+    WM_CLOSE,
     WS_EX_TOPMOST,
     user32,
 )
@@ -265,6 +268,19 @@ def show_window(hwnd: int, restore: bool = False, maximize: bool = False) -> Non
     user32.ShowWindow(
         wintypes.HWND(hwnd), SW_MAXIMIZE if maximize else (SW_RESTORE if restore else SW_SHOW)
     )
+
+
+def set_window_state(hwnd: int, state: str) -> None:
+    """normal | minimized | maximized using the matching ShowWindow command."""
+    flags = {"normal": SW_SHOWNORMAL, "minimized": SW_MINIMIZE, "maximized": SW_MAXIMIZE}
+    if state not in flags:
+        raise ValueError(f"state must be one of {sorted(flags)}, got {state!r}")
+    user32.ShowWindow(wintypes.HWND(hwnd), flags[state])
+
+
+def post_close(hwnd: int) -> bool:
+    """Ask the window to close via WM_CLOSE (returns whether it was posted)."""
+    return bool(user32.PostMessageW(wintypes.HWND(hwnd), WM_CLOSE, 0, 0))
 
 
 def is_topmost(hwnd: int) -> bool:

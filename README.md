@@ -3,7 +3,7 @@
 Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 **Dexter-1 0.8B VLA** 模型做视觉点击：agent 只下"点哪里"的自然语言指令，不需要自己从截图里估坐标。
 
 - **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮
-- **键盘与精确控制**：`type_text`、`send_keys`、`hold/release`、`press_key`、`click`、`drag`、`scroll`、剪贴板读写与窗口等待等 30 个工具
+- **键盘与精确控制**：`type_text`、`send_keys`、`hold/release`、`press_key`、`click`、`mouse_down/up`、`drag`、`scroll`、剪贴板读写与窗口等待等 36 个工具
 - **后台操作**：`window_image` / `bg_click` / `bg_menu` / `bg_scroll` 不抢前台、不动物理光标（能力有限，见文档）
 - **两种入口**：stdio MCP server，或同能力的 CLI（适合不能注册本地 MCP 的宿主）
 
@@ -47,7 +47,7 @@ opencode mcp add wincontrol --global -- <python> -m wincontrol_mcp.server
 ```
 wincontrol_mcp/
 ├── src/wincontrol_mcp/
-│   ├── server.py            # 30 个 MCP 工具：参数校验、审计、dexter_act 编排
+│   ├── server.py            # 36 个 MCP 工具：参数校验、审计、dexter_act 编排
 │   ├── cli.py               # 同能力的命令行前端
 │   ├── selftest.py          # stdio 冒烟测试（只读）
 │   ├── config.py            # 路径与运行时数据目录
@@ -68,7 +68,7 @@ wincontrol_mcp/
 │       └── driver.py        # 闭环驱动（在 dexter venv 里独立运行）
 ├── docs/
 │   ├── architecture.md      # 分层、数据流、线程与错误模型
-│   ├── tools.md             # 30 个工具的参数与边界
+│   ├── tools.md             # 36 个工具的参数与边界
 │   └── dexter.md            # Dexter-1 接入、协议、调参、排障
 ├── pyproject.toml
 ├── server.py                # 兼容 shim

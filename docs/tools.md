@@ -88,13 +88,21 @@ click_element(hwnd?, title?, name, role?, button="left", double=False, timeout=0
 - Chromium 页面内容需 Chrome 以 `--force-renderer-accessibility` 启动；`ui_tree` 会自动附加 `Chrome_RenderWidgetHostHWND` 子树
 - `timeout=0` 也会搜约 0.6s；`truncated=true` 表示节点/时间预算用完，结果可能不完整
 
-### click
+### click / mouse_down / mouse_up
 
 ```text
-click(x, y, button="left", double=False)
+click(x, y, button="left", double=False, modifiers=None, count=1, interval=0.1)
+mouse_down(button="left", x?, y?)
+mouse_up(button="left", x?, y?)
 ```
 
-仅用于**已知精确坐标**（例如上一次 `dexter_act` 返回的点）。越界直接报错，不注入。
+`click` 仅用于**已知精确坐标**（例如上一次 `dexter_act` 返回的点）。越界直接报错，不注入。
+
+- `double=True` 等价 `count=2`；`count` 夹到 1–10
+- `modifiers=["ctrl"]` 在点击期间按住 ctrl，松开后释放；支持 ctrl/alt/shift/win，例如 ctrl+click 打开新标签页
+- `interval` 是多次点击之间的间隔（0.01–1.0s）；`interval=0.2` 可稳定触发双击
+- `mouse_down` 只发按下、不释放；调用方必须在同一点或拖拽终点调用 `mouse_up`，否则鼠标会保持按住
+- 手动选择文本：`mouse_down(x1,y1)` → `move()`（可多次）→ `mouse_up()`；按下和释放各有 30/50ms 的稳定等待，给目标处理移动事件
 
 ### move / scroll / drag
 
@@ -197,6 +205,10 @@ post `WM_MOUSEMOVE` + `WM_MOUSEWHEEL`；不传坐标时用窗口中心。
 | `window_list` | `pid=None, visible_only=True, min_width=0, min_height=0, title_substr=""` | z 序返回 hwnd/state/rect/rect_logical/siblings；同 (pid, rect, class) 去重，Chrome tab 只留最前一条 |
 | `focus_window` | `title, restore=False, maximize=False, hwnd=None` | 切前台，可恢复/最大化；`hwnd` 与 `title` 二选一 |
 | `set_window_rect` | `title, x, y, width, height, hwnd=None` | 先解除最大化再落位，回读真实矩形 |
+| `minimize_window` | `title="", hwnd=None` | 最小化但保留进程/内容，可用 `set_window_state(..., "normal")` 恢复 |
+| `set_window_state` | `title="", state="normal", hwnd=None` | `normal` / `minimized` / `maximized`；normal 用 `SW_SHOWNORMAL`，不会回到之前的最大化 |
+| `move_to_monitor` | `title="", index=0, hwnd=None` | 移到 `monitors()` 的 0-based index 工作区，保留尺寸并夹到工作区，居中；最大化/最小化先恢复为 normal |
+| `close_window` | `title="", hwnd=None, force=False, timeout=3.0` | 先 `WM_CLOSE`；`force=True` 超时后终止进程。拒绝 system/explorer/winlogon 等关键进程和无法验证 owner 的窗口 |
 | `cursor_pos` | — | 当前光标 |
 | `system_info` | — | 虚拟桌面、monitors(rect/work_area/dpi/scale/primary)、DPI awareness、提权、光标 |
 

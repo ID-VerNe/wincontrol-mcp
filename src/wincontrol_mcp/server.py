@@ -83,7 +83,7 @@ from wincontrol_mcp.win32.input import (
     type_text as input_type_text,
     wheel_at,
 )
-from wincontrol_mcp.win32.process import is_elevated
+from wincontrol_mcp.win32.process import is_elevated, process_image_path, terminate_process
 from wincontrol_mcp.wait import poll_until
 from wincontrol_mcp.win32.structures import (
     INPUT,
@@ -104,11 +104,14 @@ from wincontrol_mcp.win32.window import (
     is_maximized,
     is_minimized,
     list_windows,
+    post_close,
     set_window_rect as window_set_rect,
+    set_window_state as window_set_state,
     show_window,
     window_candidates,
     window_pid,
     window_rect,
+    window_state,
     window_title,
 )
 
@@ -575,7 +578,59 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
 
 @server.tool()
 @safe
-def click(x: int, y: int, button: str = "left", double: bool = False) -> str:
+def mouse_down(button: str = "left", x: int | None = None, y: int | None = None) -> str:
+    """Press and hold a mouse button without releasing it (for selections/drags).
+
+    Pair with move()/mouse_up() to select text or drag. button is left, right
+    or middle. Optional x/y moves the cursor first; both or neither required.
+    """
+    if button not in _BUTTON_FLAGS:
+        raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    if (x is None) != (y is None):
+        raise ValueError("x and y must be given together")
+    if x is not None:
+        _check_bounds(x, y)
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.03)
+    down, _up = _BUTTON_FLAGS[button]
+    _mouse_event(down)
+    time.sleep(0.03)  # let the target register the press before a drag
+    cx, cy = input_cursor_pos()
+    _audit("mouse_down", {"button": button, "cursor": [cx, cy]})
+    return f"mouse {button} down at ({cx}, {cy}); call mouse_up({button!r}) to release"
+
+
+@server.tool()
+@safe
+def mouse_up(button: str = "left", x: int | None = None, y: int | None = None) -> str:
+    """Release a mouse button held by mouse_down()."""
+    if button not in _BUTTON_FLAGS:
+        raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    if (x is None) != (y is None):
+        raise ValueError("x and y must be given together")
+    if x is not None:
+        _check_bounds(x, y)
+        user32.SetCursorPos(int(x), int(y))
+        time.sleep(0.03)
+    _down, up = _BUTTON_FLAGS[button]
+    time.sleep(0.05)  # let queued moves update the selection before releasing
+    _mouse_event(up)
+    cx, cy = input_cursor_pos()
+    _audit("mouse_up", {"button": button, "cursor": [cx, cy]})
+    return f"mouse {button} up at ({cx}, {cy})"
+
+
+@server.tool()
+@safe
+def click(
+    x: int,
+    y: int,
+    button: str = "left",
+    double: bool = False,
+    modifiers: list[str] | None = None,
+    count: int = 1,
+    interval: float = 0.1,
+) -> str:
     """Click at an exact pixel you already know (escape hatch, use sparingly).
 
     NEVER estimate x/y by eyeballing a screenshot - that is what
@@ -583,24 +638,50 @@ def click(x: int, y: int, button: str = "left", double: bool = False) -> str:
     earlier tool result (dexter_act capture, an app's own coordinates), or a
     target whose pixel position is known exactly from the app/API.
 
-    button: 'left' (default), 'right' or 'middle'. double=True performs a
-    double-click. Works on normal windows; elevated windows reject it unless
-    this server runs elevated.
+    button: 'left' (default), 'right' or 'middle'. double=True is shorthand
+    for count=2. modifiers is a list of ctrl/alt/shift/win to hold around the
+    click(s), e.g. modifiers=["ctrl"] opens a link in a new browser tab.
+    count clicks are separated by interval seconds (default 0.1); use
+    interval=0.2 for a deliberate double-click.
     """
     if button not in _BUTTON_FLAGS:
         raise ValueError(f"button must be one of {sorted(_BUTTON_FLAGS)}, got {button!r}")
+    count = max(1, min(int(count), 10))
+    if double and count == 1:
+        count = 2
+    interval = max(0.01, min(float(interval), 1.0))
+    mods: list[int] = []
+    if isinstance(modifiers, str):
+        modifiers = [modifiers]
+    for token in modifiers or []:
+        vk = _resolve_key(token)
+        if vk not in (0x11, 0x12, 0x10, 0x5B):
+            raise ValueError(f"modifier must be ctrl/alt/shift/win, got {token!r}")
+        mods.append(vk)
     _check_bounds(x, y)
     down, up = _BUTTON_FLAGS[button]
     user32.SetCursorPos(int(x), int(y))
     time.sleep(0.03)
-    for i in range(2 if double else 1):
-        _mouse_event(down)
-        time.sleep(0.06)
-        _mouse_event(up)
-        if i == 0 and double:
-            time.sleep(0.09)
-    _audit("click", {"x": x, "y": y, "button": button, "double": double})
-    return f"clicked ({x}, {y}) {button}{'+double' if double else ''}"
+    try:
+        for vk in mods:
+            _send([_key(vk)])
+        for i in range(count):
+            _mouse_event(down)
+            time.sleep(0.06)
+            _mouse_event(up)
+            if i < count - 1:
+                time.sleep(interval)
+    finally:
+        for vk in reversed(mods):
+            _send([_key(vk, up=True)])
+    _audit(
+        "click",
+        {"x": x, "y": y, "button": button, "double": double, "count": count,
+         "modifiers": [m for m in (modifiers or [])], "interval": interval},
+    )
+    suffix = f" x{count}" if count > 1 else ""
+    mod_note = f"+{'+'.join(modifiers)}" if modifiers else ""
+    return f"clicked ({x}, {y}) {button}{mod_note}{suffix} (interval={interval}s)"
 
 
 @server.tool()
@@ -1245,6 +1326,168 @@ def set_window_rect(
         f"set window {wtitle!r} to ({left}, {top}, {right - left}, {bottom - top}) "
         f"(SetWindowPos={'ok' if ok else 'failed'})"
     )
+
+
+@server.tool()
+@safe
+def minimize_window(title: str = "", hwnd: int | None = None) -> str:
+    """Minimize a window; it stays alive and can be restored with
+    set_window_state(..., "normal") or focus_window(restore=True)."""
+    wid, wtitle = _resolve_window(hwnd, title)
+    window_set_state(wid, "minimized")
+    time.sleep(0.15)
+    state = window_state(wid)
+    _audit("minimize_window", {"title": wtitle, "hwnd": wid, "state": state})
+    return f"minimized {wtitle!r} (hwnd={wid}, state={state})"
+
+
+@server.tool()
+@safe
+def set_window_state(
+    title: str = "", state: str = "normal", hwnd: int | None = None
+) -> str:
+    """Set a window to normal, minimized or maximized.
+
+    Uses ShowWindow(SW_SHOWNORMAL/SW_MINIMIZE/SW_MAXIMIZE); the window keeps
+    its process and content. `normal` also un-maximizes a previously maximized
+    window instead of returning it to maximized.
+    """
+    state = (state or "").strip().lower()
+    if state not in ("normal", "minimized", "maximized"):
+        raise ValueError("state must be normal, minimized or maximized")
+    wid, wtitle = _resolve_window(hwnd, title)
+    window_set_state(wid, state)
+    time.sleep(0.2)
+    actual = window_state(wid)
+    _audit("set_window_state", {"title": wtitle, "hwnd": wid, "requested": state,
+                                "actual": actual})
+    return json.dumps(
+        {"ok": actual == state, "hwnd": wid, "title": wtitle,
+         "requested": state, "state": actual, "rect": list(window_rect(wid))},
+        ensure_ascii=False,
+    )
+
+
+@server.tool()
+@safe
+def move_to_monitor(
+    title: str = "", index: int = 0, hwnd: int | None = None
+) -> str:
+    """Move a window to a monitor's work area, preserving (clamped) size.
+
+    Monitor `index` is the same 0-based order reported by system_info()'s
+    `monitors` (primary first). A maximized/minimized window is restored first,
+    then centered in the target work area; oversized windows are shrunk to fit
+    so dexter_act()'s capture box covers the whole frame.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    mons = monitors()
+    index = int(index)
+    if not 0 <= index < len(mons):
+        raise ValueError(f"monitor index {index} out of range; available 0..{len(mons) - 1}")
+    target = mons[index]
+    wl, wt, wr, wb = target["work_area"]
+    if is_maximized(wid) or is_minimized(wid):
+        # SW_RESTORE would return a minimized-then-maximized window to
+        # maximized; force a real normal state before SetWindowPos.
+        window_set_state(wid, "normal")
+        time.sleep(0.35)
+    left, top, right, bottom = window_rect(wid)
+    width = min(max(200, right - left), wr - wl)
+    height = min(max(120, bottom - top), wb - wt)
+    x = wl + (wr - wl - width) // 2
+    y = wt + (wb - wt - height) // 2
+    ok = window_set_rect(wid, x, y, width, height)
+    time.sleep(0.25)
+    actual = list(window_rect(wid))
+    _audit(
+        "move_to_monitor",
+        {"title": wtitle, "hwnd": wid, "monitor": index,
+         "device": target["device"], "actual": actual, "ok": bool(ok)},
+    )
+    return json.dumps(
+        {"ok": bool(ok), "hwnd": wid, "title": wtitle, "monitor": index,
+         "device": target["device"], "work_area": target["work_area"],
+         "rect": actual},
+        ensure_ascii=False,
+    )
+
+
+_CRITICAL_PROCESSES = {
+    "system", "registry", "smss.exe", "csrss.exe", "wininit.exe", "services.exe",
+    "lsass.exe", "winlogon.exe", "dwm.exe", "explorer.exe", "sihost.exe",
+    "fontdrvhost.exe", "ctfmon.exe",
+}
+
+
+@server.tool()
+@safe
+def close_window(
+    title: str = "",
+    hwnd: int | None = None,
+    force: bool = False,
+    timeout: float = 3.0,
+) -> str:
+    """Ask a window to close with WM_CLOSE, optionally terminating its process.
+
+    Refuses system/shell processes (explorer, winlogon, ...) and windows whose
+    owner cannot be verified, so a typo cannot kill the desktop. `force=False`
+    (default) lets the app show its save confirmation; if the window is still
+    alive after `timeout`, returns ok=false and suggests force=True. `force=True`
+    calls TerminateProcess on the owning process, which closes ALL of that
+    process's windows - use it only on disposable apps.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    if not user32.IsWindow(wid):
+        raise ValueError(f"hwnd {wid} is not a valid window")
+    pid = window_pid(wid)
+    if pid in (0, 4) or pid == os.getpid():
+        raise ValueError(f"refusing to close system/self process (pid={pid})")
+    image = process_image_path(pid)
+    owner = os.path.basename(image).lower() if image else ""
+    if not owner:
+        raise ValueError(f"cannot verify owner of hwnd {wid} (pid={pid}); refusing to close")
+    if owner in _CRITICAL_PROCESSES:
+        raise ValueError(f"refusing to close system process {owner!r} (pid={pid})")
+    timeout = max(0.2, min(float(timeout), 30.0))
+    posted = post_close(wid)
+    closed, waited, _timed_out = poll_until(
+        lambda: not user32.IsWindow(wid), timeout, 0.05
+    )
+    method = "wm_close"
+    if not closed and force:
+        if terminate_process(pid):
+            method = "terminate_process"
+            closed, waited2, _ = poll_until(
+                lambda: not user32.IsWindow(wid), 2.0, 0.05
+            )
+            waited += waited2
+        else:
+            method = "terminate_failed"
+    _audit(
+        "close_window",
+        {"title": wtitle, "hwnd": wid, "pid": pid, "process": owner,
+         "force": force, "posted": bool(posted), "closed": bool(closed),
+         "method": method, "waited_s": waited},
+    )
+    result = {
+        "ok": bool(closed),
+        "closed": bool(closed),
+        "hwnd": wid,
+        "title": wtitle,
+        "pid": pid,
+        "process": owner,
+        "posted": bool(posted),
+        "method": method,
+        "waited_s": waited,
+        "force": force,
+    }
+    if not closed:
+        result["hint"] = (
+            "window is still open; it may be showing a save dialog. "
+            "Pass force=True only for a disposable app (terminates its process)."
+        )
+    return json.dumps(result, ensure_ascii=False)
 
 
 @server.tool()
