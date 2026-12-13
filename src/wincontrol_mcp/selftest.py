@@ -3,7 +3,8 @@
 Spawns the server, does the MCP handshake, lists tools, calls read-only tools,
 then creates two local probe windows and verifies real text/key/click
 injection (including a deliberately stolen focus). The probe windows are
-destroyed on exit; the only file written is the existing selftest screenshot.
+destroyed on exit and create no probe files; the server still appends its usual
+audit log, and selftest still writes its usual screenshot.
 
     python -m wincontrol_mcp.selftest
 """
