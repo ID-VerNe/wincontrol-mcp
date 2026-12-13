@@ -13,13 +13,14 @@
 ### screenshot
 
 ```text
-screenshot(x?, y?, width?, height?, window?, max_side=0, fmt="png", quality=90)
+screenshot(x?, y?, width?, height?, window?, max_side=0, fmt="png", quality=90, fingerprint=False)
 ```
 
 区域优先级：`window`（标题子串 → 窗口矩形）> 显式 `x/y/width/height` > 整个虚拟桌面。
 
 - `max_side`：最长边超过该值时等比缩小
 - `fmt="jpeg"` + `quality`：压缩载荷，适合大屏
+- `fingerprint=True`：文本里附加返回图的 `sha256`（降采样后的 RGB 像素 + 尺寸），适合前后对比
 - 返回 `[TextContent, ImageContent]`，文本里有捕获区域、实际尺寸、光标位置
 - 区域四值必须成组；窗口不可见/最小化时报错
 
@@ -36,6 +37,18 @@ PrintWindow(`PW_RENDERFULLCONTENT`) 离屏渲染，窗口被遮挡也能截，�
 - 最小化窗口直接拒绝（无渲染内容）
 - 部分硬件加速窗口离屏绘制为空，回退到屏幕抓取（要求窗口可见），返回文本标注来源
 - 只负责"看"，操作走 `bg_*`
+
+### image_diff
+
+```text
+image_diff(a, b, threshold=16)
+```
+
+- `a` / `b`：绝对路径、`data:image/...;base64,...` 或原始 base64（例如 screenshot 的 ImageContent）
+- 两图尺寸必须一致；否则报 `image sizes differ: AxB vs CxD`
+- `threshold` 0–254：最大 RGB 通道差超过该值才算变化
+- 返回 `{changed_ratio, changed_pixels, total_pixels, bbox, size, threshold, mean_abs_diff}`；`bbox` 是变化并集，图片像素坐标
+- 用于判断"点了有没有反应"，不替代人/模型对画面的判断
 
 ## 点击与输入
 
@@ -94,14 +107,30 @@ drag(x1, y1, x2, y2, steps=12)  # 左键按住拖动
 ### type_text / press_key
 
 ```text
-type_text(text, window?, hwnd?, focus=True)   # Unicode，含中文/emoji
+type_text(text, window?, hwnd?, focus=True, enter=False)   # Unicode，含中文/emoji
 press_key(keys, window?, hwnd?, focus=True)   # "enter" "ctrl+c" "alt+tab" "f5" ...
 ```
 
 - `window`/`hwnd`：声明注入目标；`focus=True`（默认）先切前台，`SetForegroundWindow` 失败直接报错，不盲发
 - 返回 JSON：`target_hwnd`、`foreground_hwnd/title`、`foreground_after_hwnd/title`；前后不一致会带 `warning`
 - Chrome 地址栏用 `F6`（`ctrl+l` 可能被页面/输入法截走）
-- `press_key` 的修饰键（ctrl/alt/shift/win）会按住，最后按主键后逆序释放。
+- `press_key` 的修饰键（ctrl/alt/shift/win）会按住，最后按主键后逆序释放
+- `type_text(enter=True)` 在文本后按一次回车
+
+### send_keys / hold / release / repeat
+
+```text
+send_keys(keys, interval=0.05, window?, hwnd?, focus=True)
+hold(key, window?, hwnd?, focus=True)
+release(key, window?, hwnd?, focus=True)
+repeat(key, n=5, interval=0.05, window?, hwnd?, focus=True)
+```
+
+- `send_keys` 每步是组合键（`ctrl+a`、`f6`、`enter`）、单键，或文本（`hello`、`https://...`）；`text:` 前缀强制按文本输入，可含 `+`
+- 失败立即停止并返回 `{ok:false, step, key, error, executed}`，不抛异常；成功返回 `{ok:true, steps, interval, ...}`
+- `hold` 按住键不释放，`release` 发送 key-up；服务端记录已按住键，重复 hold 会报错，崩溃的客户端需手动 release
+- `repeat` 连续按同一键/组合最多 200 次；失败同样返回 `{ok:false, step, key, error, executed}`
+- 四个工具都返回注入目标 hwnd/标题及注入前后前台窗口
 
 ### clipboard_get / clipboard_set
 

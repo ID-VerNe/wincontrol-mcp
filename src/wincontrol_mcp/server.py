@@ -51,6 +51,7 @@ from mcp.types import ImageContent, TextContent
 from PIL import ImageGrab
 
 from wincontrol_mcp import uia as uia_mod
+from wincontrol_mcp import vision as vision_mod
 from wincontrol_mcp.audit import audit as _audit, text_payload as _text_payload
 from wincontrol_mcp.config import SERVER_STDERR_LOG
 from wincontrol_mcp.dexter.service import (
@@ -77,6 +78,7 @@ from wincontrol_mcp.win32.dpi import (
 from wincontrol_mcp.win32.input import (
     cursor_pos as input_cursor_pos,
     key_event,
+    press_enter as input_press_enter,
     send_inputs,
     type_text as input_type_text,
     wheel_at,
@@ -145,6 +147,8 @@ def _key(vk: int, up: bool = False) -> INPUT:
 
 def _resolve_key(token: str) -> int:
     t = token.strip().lower()
+    if not t:
+        raise ValueError("empty key")
     if t in _VK:
         return _VK[t]
     if len(t) == 1 and t.isalnum():
@@ -155,6 +159,34 @@ def _resolve_key(token: str) -> int:
             return 0x6F + n  # F1=0x70 ... F24=0x87
         raise ValueError(f"unknown function key: {token!r} (F1-F24)")
     raise ValueError(f"unknown key: {token!r}")
+
+
+def _is_key_token(token: str) -> bool:
+    t = token.strip().lower()
+    if not t:
+        return False
+    if t in _VK:
+        return True
+    if len(t) == 1 and t.isalnum():
+        return True
+    return t[0] == "f" and t[1:].isdigit() and 1 <= int(t[1:]) <= 24
+
+
+def _combo_inputs(keys: str) -> list[INPUT]:
+    """Build the down/up event list for one key or modifier combo."""
+    parts = [p for p in keys.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"empty key combo: {keys!r}")
+    mods = [_resolve_key(p) for p in parts[:-1]]
+    main = _resolve_key(parts[-1])
+    inputs = [_key(vk) for vk in mods]
+    inputs.append(_key(main))
+    inputs.append(_key(main, up=True))
+    inputs.extend(_key(vk, up=True) for vk in reversed(mods))
+    return inputs
+
+
+_HELD_KEYS: dict[int, str] = {}
 
 
 # ------------------------------------------------------------ screen / windows
@@ -333,6 +365,7 @@ def screenshot(
     fmt: str = "png",
     quality: int = 90,
     hwnd: int | None = None,
+    fingerprint: bool = False,
 ) -> list[TextContent | ImageContent]:
     """Capture the screen and return it as an image.
 
@@ -345,7 +378,8 @@ def screenshot(
     multi-monitor grab stays small in the agent's context; fmt='jpeg' with
     quality shrinks the payload further. The text part reports the captured
     region and the current cursor position; click/move coordinates use the
-    same physical-pixel space.
+    same physical-pixel space. fingerprint=True adds a sha256 of the returned
+    RGB pixels for cheap before/after comparison.
     """
     vx, vy, vw, vh = virtual_screen()
     area = (x, y, width, height)
@@ -383,6 +417,8 @@ def screenshot(
         f"captured {size_note} px, region=[{bbox[0]}, {bbox[1]}, {bbox[2]}, {bbox[3]}], "
         f"cursor=({cx}, {cy}); click/move coordinates use this same physical-pixel space"
     )
+    if fingerprint:
+        info += f", sha256={vision_mod.fingerprint(img)}"
     return [
         TextContent(type="text", text=info),
         ImageContent(type="image", data=base64.b64encode(payload).decode("ascii"), mime_type=mime),
@@ -432,6 +468,30 @@ def window_image(
         TextContent(type="text", text=info),
         ImageContent(type="image", data=base64.b64encode(payload).decode("ascii"), mime_type=mime),
     ]
+
+
+@server.tool()
+@safe
+def image_diff(a: str, b: str, threshold: int = 16) -> str:
+    """Compare two images pixel-by-pixel and report what changed.
+
+    `a` and `b` accept an absolute file path, a `data:image/...;base64,...`
+    URL, or a raw base64 image (for example the payload returned by
+    screenshot). Images must have the same dimensions; otherwise a readable
+    error asks you to recapture with the same region/max_side. A pixel counts
+    as changed when its largest RGB channel delta exceeds `threshold`
+    (0-254, default 16). Returns changed_ratio, changed_pixels, union `bbox`
+    in image pixels, size, threshold and mean_abs_diff. Use it to check
+    "did clicking actually change the screen"; it does not replace looking
+    at the image or the model's judgment.
+    """
+    result = vision_mod.diff(a, b, threshold=threshold)
+    _audit(
+        "image_diff",
+        {"a": a[:120], "b": b[:120], "threshold": threshold,
+         "changed_ratio": result["changed_ratio"]},
+    )
+    return json.dumps(result, ensure_ascii=False)
 
 
 @server.tool()
@@ -594,24 +654,30 @@ def type_text(
     window: str = "",
     hwnd: int | None = None,
     focus: bool = True,
+    enter: bool = False,
 ) -> str:
     """Type text into the currently focused control using Unicode key events.
 
     Works with Chinese and other scripts. Pass `window` (title substring) or
     `hwnd` to verify/force the destination first; focus=True fails instead of
     typing into a different window when SetForegroundWindow is refused.
+    enter=True presses Enter once after the text (handy for search boxes).
     Returns the foreground hwnd/title seen before and after injection.
     """
     if not text:
         raise ValueError("text is empty")
     ctx = _input_target(hwnd, window, focus)
     input_type_text(text, 0.015)
+    if enter:
+        input_press_enter()
     _audit(
         "type_text",
         {**_text_payload(text), "target_hwnd": ctx["target_hwnd"],
-         "foreground_hwnd": ctx["foreground_hwnd"]},
+         "foreground_hwnd": ctx["foreground_hwnd"], "enter": enter},
     )
-    return _input_result(ctx, {"ok": True, "chars": len(text), "focus_requested": focus})
+    return _input_result(
+        ctx, {"ok": True, "chars": len(text), "enter": enter, "focus_requested": focus}
+    )
 
 
 @server.tool()
@@ -633,15 +699,7 @@ def press_key(
     the foreground hwnd/title before and after, so a key that landed in the
     wrong window is visible instead of silent.
     """
-    parts = [p for p in keys.split("+") if p.strip()]
-    if not parts:
-        raise ValueError(f"empty key combo: {keys!r}")
-    mods = [_resolve_key(p) for p in parts[:-1]]
-    main = _resolve_key(parts[-1])
-    inputs = [_key(vk) for vk in mods]
-    inputs.append(_key(main))
-    inputs.append(_key(main, up=True))
-    inputs.extend(_key(vk, up=True) for vk in reversed(mods))
+    inputs = _combo_inputs(keys)
     ctx = _input_target(hwnd, window, focus)
     _send(inputs)
     _audit(
@@ -650,6 +708,172 @@ def press_key(
          "foreground_hwnd": ctx["foreground_hwnd"]},
     )
     return _input_result(ctx, {"ok": True, "keys": keys, "focus_requested": focus})
+
+
+@server.tool()
+@safe
+def send_keys(
+    keys: list[str],
+    interval: float = 0.05,
+    window: str = "",
+    hwnd: int | None = None,
+    focus: bool = True,
+) -> str:
+    """Run a mixed sequence of key combos and text in one focused call.
+
+    Each step is one of:
+    - a key or combo: `enter`, `tab`, `f6`, `ctrl+a`, `alt+tab`, `shift+home`
+    - a text run: `hello`, `https://example.com` (anything that is not a key)
+    - `text:` prefix to force text, including plus signs: `text:a+b`
+
+    Steps run in order with `interval` seconds between them. On the first
+    failure it stops immediately and returns `{ok:false, step, key, error,
+    executed}` instead of raising, so the caller can see how far it got.
+    Target/foreground hwnd and title are included like press_key.
+    """
+    if not keys:
+        raise ValueError("keys must not be empty")
+    if len(keys) > 200:
+        raise ValueError("keys accepts at most 200 steps")
+    interval = max(0.0, min(float(interval), 1.0))
+    ctx = _input_target(hwnd, window, focus)
+    executed = 0
+    for step, raw in enumerate(keys, 1):
+        token = str(raw)
+        try:
+            if not token.strip():
+                raise ValueError("empty step")
+            if token.startswith("text:"):
+                input_type_text(token[5:], 0.015)
+            elif "+" in token or _is_key_token(token):
+                _send(_combo_inputs(token))
+            else:
+                input_type_text(token, 0.015)
+            executed = step
+        except Exception as exc:
+            _audit(
+                "send_keys",
+                {"steps": len(keys), "failed_step": step, "key": token,
+                 "target_hwnd": ctx["target_hwnd"], "executed": executed},
+            )
+            return _input_result(
+                ctx,
+                {"ok": False, "step": step, "key": token,
+                 "error": f"{type(exc).__name__}: {exc}", "executed": executed},
+            )
+        if step < len(keys):
+            time.sleep(interval)
+    _audit(
+        "send_keys",
+        {"steps": len(keys), "interval": interval, "target_hwnd": ctx["target_hwnd"],
+         "focus_requested": focus},
+    )
+    return _input_result(
+        ctx,
+        {"ok": True, "steps": len(keys), "interval": interval, "focus_requested": focus},
+    )
+
+
+@server.tool()
+@safe
+def hold(key: str, window: str = "", hwnd: int | None = None, focus: bool = True) -> str:
+    """Press and keep a key down until release() (e.g. hold("shift")).
+
+    A combo such as `ctrl+shift` holds every key in order. Calling hold twice
+    for an already-held key raises instead of stacking another keydown; call
+    release(key) when done. The server never auto-releases held keys, so a
+    crashed client can leave a modifier down - release it explicitly.
+    """
+    parts = [p for p in key.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"empty key combo: {key!r}")
+    vks = [_resolve_key(p) for p in parts]
+    already = [p for p, vk in zip(parts, vks) if vk in _HELD_KEYS]
+    if already:
+        raise ValueError(f"already held: {', '.join(already)}; call release first")
+    ctx = _input_target(hwnd, window, focus)
+    _send([_key(vk) for vk in vks])
+    for part, vk in zip(parts, vks):
+        _HELD_KEYS[vk] = part.strip().lower()
+    _audit(
+        "hold",
+        {"key": key, "target_hwnd": ctx["target_hwnd"], "held_keys": sorted(_HELD_KEYS.values())},
+    )
+    return _input_result(
+        ctx,
+        {"ok": True, "held": key, "held_keys": sorted(_HELD_KEYS.values()),
+         "focus_requested": focus},
+    )
+
+
+@server.tool()
+@safe
+def release(key: str, window: str = "", hwnd: int | None = None, focus: bool = True) -> str:
+    """Release a key held by hold(); safe to call for a key that is not held."""
+    parts = [p for p in key.split("+") if p.strip()]
+    if not parts:
+        raise ValueError(f"empty key combo: {key!r}")
+    vks = [_resolve_key(p) for p in parts]
+    ctx = _input_target(hwnd, window, focus)
+    _send([_key(vk, up=True) for vk in reversed(vks)])
+    was_held = all(vk in _HELD_KEYS for vk in vks)
+    for vk in vks:
+        _HELD_KEYS.pop(vk, None)
+    _audit(
+        "release",
+        {"key": key, "target_hwnd": ctx["target_hwnd"], "was_held": was_held,
+         "held_keys": sorted(_HELD_KEYS.values())},
+    )
+    result = {"ok": True, "released": key, "was_held": was_held,
+              "held_keys": sorted(_HELD_KEYS.values()), "focus_requested": focus}
+    if not was_held:
+        result["warning"] = f"{key!r} was not held by this server; sent key-up anyway"
+    return _input_result(ctx, result)
+
+
+@server.tool()
+@safe
+def repeat(
+    key: str,
+    n: int = 5,
+    interval: float = 0.05,
+    window: str = "",
+    hwnd: int | None = None,
+    focus: bool = True,
+) -> str:
+    """Press the same key or combo n times with a delay between presses."""
+    n = max(1, min(int(n), 200))
+    interval = max(0.0, min(float(interval), 1.0))
+    inputs = _combo_inputs(key)
+    ctx = _input_target(hwnd, window, focus)
+    executed = 0
+    for step in range(1, n + 1):
+        try:
+            _send(inputs)
+            executed = step
+        except Exception as exc:
+            _audit(
+                "repeat",
+                {"key": key, "n": n, "failed_step": step,
+                 "target_hwnd": ctx["target_hwnd"], "executed": executed},
+            )
+            return _input_result(
+                ctx,
+                {"ok": False, "step": step, "key": key,
+                 "error": f"{type(exc).__name__}: {exc}", "executed": executed},
+            )
+        if step < n:
+            time.sleep(interval)
+    _audit(
+        "repeat",
+        {"key": key, "n": n, "interval": interval,
+         "target_hwnd": ctx["target_hwnd"], "focus_requested": focus},
+    )
+    return _input_result(
+        ctx,
+        {"ok": True, "key": key, "repeats": n, "interval": interval,
+         "focus_requested": focus},
+    )
 
 
 @server.tool()
