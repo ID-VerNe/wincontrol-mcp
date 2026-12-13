@@ -128,6 +128,10 @@ def tab_list(browser_hwnd: int) -> dict:
     if not rows:
         raise ValueError(f"no Chromium tabs found for hwnd={browser_hwnd}")
 
+    # Top-level windows are in z-order, which changes when a tab is activated.
+    # Use the stable hwnd as the fallback index order so a saved index still
+    # points at the same tab after another tab has been selected.
+    rows.sort(key=lambda row: row["hwnd"])
     rows = _merge_uia_titles(rows, _uia_titles(browser_hwnd))
 
     # The foreground tab wins.  Lacking that, keep the caller's hwnd when it is

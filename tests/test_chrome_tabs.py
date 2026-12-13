@@ -35,6 +35,18 @@ def test_tab_list_marks_active_and_cleans_titles(chromium):
     assert [t["active"] for t in data["tabs"]] == [True, False]
 
 
+def test_tab_index_is_stable_when_z_order_flips(chromium, monkeypatch):
+    flipped = [
+        {"hwnd": 12, "title": "B - Google Chrome", "pid": 10,
+         "class": "Chrome_WidgetWin_1", "state": "minimized"},
+        {"hwnd": 11, "title": "A - Google Chrome", "pid": 10,
+         "class": "Chrome_WidgetWin_1", "state": "maximized"},
+    ]
+    monkeypatch.setattr(chromium, "list_windows", lambda **kwargs: flipped)
+    data = chromium.tab_list(11)
+    assert [(t["index"], t["hwnd"]) for t in data["tabs"]] == [(0, 11), (1, 12)]
+
+
 def test_tab_list_uses_uia_order_when_it_maps(chromium, monkeypatch):
     monkeypatch.setattr(chromium, "_uia_titles", lambda hwnd: ["B", "A"])
     data = chromium.tab_list(11)
