@@ -103,6 +103,33 @@ press_key(keys, window?, hwnd?, focus=True)   # "enter" "ctrl+c" "alt+tab" "f5" 
 - Chrome 地址栏用 `F6`（`ctrl+l` 可能被页面/输入法截走）
 - `press_key` 的修饰键（ctrl/alt/shift/win）会按住，最后按主键后逆序释放。
 
+### clipboard_get / clipboard_set
+
+```text
+clipboard_get() -> str
+clipboard_set(text) -> "copied N characters"
+```
+
+- 只读写 CF_UNICODETEXT；CJK、emoji 与换行原样往返（1MB 文本实测一致）
+- 剪贴板被其他进程占用时，`OpenClipboard` 重试 3 次（0.05/0.1/0.15s），仍失败抛 `clipboard is held by another process`
+- 返回内容不进审计日志，只记 `chars`
+- 这是全局副作用：测试脚本应先 `clipboard_get()` 保存原内容，结束时写回
+
+### wait_window / wait_window_closed / wait_title_change
+
+```text
+wait_window(title?, hwnd?, state="visible", timeout=10, interval=0.1)
+wait_window_closed(title?, hwnd?, timeout=10, interval=0.1)
+wait_title_change(hwnd?, title?, timeout=5, interval=0.1, foreground=False)
+```
+
+- `wait_window.state`：`visible`（默认，排除 minimized）/ `exists` / `normal` / `maximized` / `minimized`
+- 成功返回 `{found, waited_s, window}`；超时报已等待秒数、最后状态和 top-3 相近标题，便于发现标题拼写错误
+- `wait_window_closed` 以 `IsWindow` 销毁为准；隐藏/最小化不算关闭；目标已不存在时立即返回 `waited_s=0`
+- `wait_title_change` 默认监视解析出的 hwnd 标题，窗口销毁也算变化；`foreground=True` 监视前台 hwnd+title，用于 Chrome tab 切换
+- `foreground=True` 会忽略瞬时空标题和其他进程抢前台，只认同进程窗口的切换，避免把弹到 Explorer 当成成功
+- `interval` 会夹到 0.02–1.0s；`timeout` 夹到 0.1–120s
+
 ## 后台操作
 
 ### bg_click

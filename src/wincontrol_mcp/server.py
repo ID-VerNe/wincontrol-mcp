@@ -64,6 +64,7 @@ from wincontrol_mcp.dexter.service import (
     touch as _dexter_touch,
 )
 from wincontrol_mcp.win32 import background
+from wincontrol_mcp.win32 import clipboard as clipboard_mod
 from wincontrol_mcp.win32.capture import encode_image as _encode_image
 from wincontrol_mcp.win32.capture import print_window as _print_window
 from wincontrol_mcp.win32.dpi import (
@@ -81,6 +82,7 @@ from wincontrol_mcp.win32.input import (
     wheel_at,
 )
 from wincontrol_mcp.win32.process import is_elevated
+from wincontrol_mcp.wait import poll_until
 from wincontrol_mcp.win32.structures import (
     INPUT,
     MOUSEEVENTF_LEFTDOWN,
@@ -103,6 +105,7 @@ from wincontrol_mcp.win32.window import (
     set_window_rect as window_set_rect,
     show_window,
     window_candidates,
+    window_pid,
     window_rect,
     window_title,
 )
@@ -246,6 +249,31 @@ def _input_result(ctx: dict, extra: dict) -> str:
         )
         result["warning"] = f"{ctx['warning']}; {changed}" if ctx.get("warning") else changed
     return json.dumps(result, ensure_ascii=False)
+
+
+def _match_window_row(title: str, hwnd: int | None, state: str) -> dict | None:
+    """Current row for a wait_* probe; None means "not there yet"."""
+    if hwnd is not None:
+        if not user32.IsWindow(hwnd):
+            return None
+        row = {"hwnd": int(hwnd), "title": window_title(hwnd), "state": window_state(hwnd)}
+    else:
+        needle = (title or "").strip().lower()
+        if not needle:
+            return None
+        rows = [r for r in list_windows() if needle in r["title"].lower()]
+        if not rows:
+            return None
+        rows.sort(
+            key=lambda r: (r["title"].strip().lower() == needle, -int(r.get("z", 0))),
+            reverse=True,
+        )
+        row = rows[0]
+    if state == "visible" and row["state"] == "minimized":
+        return None
+    if state not in ("visible", "exists") and row["state"] != state:
+        return None
+    return row
 
 
 def safe(fn):
@@ -626,6 +654,32 @@ def press_key(
 
 @server.tool()
 @safe
+def clipboard_get() -> str:
+    """Read the clipboard as Unicode text.
+
+    Returns "" when the clipboard has no text. The audit log records only the
+    character count, never the content.
+    """
+    text = clipboard_mod.get_text()
+    _audit("clipboard_get", {"chars": len(text)})
+    return text
+
+
+@server.tool()
+@safe
+def clipboard_set(text: str) -> str:
+    """Replace the clipboard with `text` (CJK/emoji safe).
+
+    Retries three times when another process holds the clipboard open, then
+    raises a readable error. The reply and audit log carry the length only.
+    """
+    count = clipboard_mod.set_text(text)
+    _audit("clipboard_set", {"chars": count})
+    return f"copied {count} characters"
+
+
+@server.tool()
+@safe
 def window_list(
     pid: int | None = None,
     visible_only: bool = True,
@@ -770,6 +824,151 @@ def click_element(
     )
     return json.dumps(
         {"ok": True, "hwnd": wid, "title": wtitle, "element": element},
+        ensure_ascii=False,
+    )
+
+
+@server.tool()
+@safe
+def wait_window(
+    title: str = "",
+    hwnd: int | None = None,
+    state: str = "visible",
+    timeout: float = 10.0,
+    interval: float = 0.1,
+) -> str:
+    """Wait until a window exists in the requested state.
+
+    `state`: visible (default, excludes minimized), exists (any state),
+    normal, maximized or minimized. Polls every `interval` seconds and fails
+    with the elapsed time plus the closest window titles, so a typo in
+    `title` is debuggable instead of a bare timeout.
+    """
+    allowed = {"visible", "exists", "normal", "maximized", "minimized"}
+    state = (state or "visible").strip().lower()
+    if state not in allowed:
+        raise ValueError(f"state must be one of {sorted(allowed)}")
+    if hwnd is None and not (title or "").strip():
+        raise ValueError("pass title or hwnd")
+    timeout = max(0.1, min(float(timeout), 120.0))
+    row, waited, timed_out = poll_until(
+        lambda: _match_window_row(title, hwnd, state), timeout, interval
+    )
+    if timed_out or not row:
+        last = "not found"
+        if hwnd is not None and user32.IsWindow(hwnd):
+            last = f"state={window_state(hwnd)} title={window_title(hwnd)!r}"
+        cands = window_candidates(title) if title else []
+        hint = "; closest: " + ", ".join(
+            f"{c['title']!r} (hwnd={c['hwnd']}, {c['state']})" for c in cands
+        ) if cands else ""
+        raise ToolError(
+            f"window {title or hwnd!r} not {state} after {waited:.1f}s; last: {last}{hint}"
+        )
+    _audit(
+        "wait_window",
+        {"title": title, "hwnd": row["hwnd"], "state": state, "waited_s": waited},
+    )
+    return json.dumps({"found": True, "waited_s": waited, "window": row}, ensure_ascii=False)
+
+
+@server.tool()
+@safe
+def wait_window_closed(
+    title: str = "",
+    hwnd: int | None = None,
+    timeout: float = 10.0,
+    interval: float = 0.1,
+) -> str:
+    """Wait until a window handle is destroyed (the window actually closed).
+
+    If the target is already gone, returns immediately with ``waited_s=0``.
+    Hiding or minimizing a window does not count as closed.
+    """
+    if hwnd is None and not (title or "").strip():
+        raise ValueError("pass title or hwnd")
+    target = hwnd
+    if target is None:
+        target = find_window(title)
+    if target is None or not user32.IsWindow(target):
+        _audit("wait_window_closed", {"title": title, "hwnd": target, "waited_s": 0.0})
+        return json.dumps(
+            {"closed": True, "hwnd": target, "waited_s": 0.0}, ensure_ascii=False
+        )
+    last_title = window_title(target)
+    timeout = max(0.1, min(float(timeout), 120.0))
+    closed, waited, timed_out = poll_until(
+        lambda: not user32.IsWindow(target), timeout, interval
+    )
+    if timed_out or not closed:
+        raise ToolError(
+            f"window {last_title!r} (hwnd={target}) is still open after {waited:.1f}s; "
+            f"state={window_state(target)}"
+        )
+    _audit("wait_window_closed", {"title": last_title, "hwnd": target, "waited_s": waited})
+    return json.dumps(
+        {"closed": True, "hwnd": target, "title": last_title, "waited_s": waited},
+        ensure_ascii=False,
+    )
+
+
+@server.tool()
+@safe
+def wait_title_change(
+    hwnd: int | None = None,
+    title: str = "",
+    timeout: float = 5.0,
+    interval: float = 0.1,
+    foreground: bool = False,
+) -> str:
+    """Wait until a window's title changes (or its handle is destroyed).
+
+    With `foreground=True` it watches whichever window is in front, which is
+    what catches Chrome tab switches (each tab has its own top-level hwnd).
+    """
+    timeout = max(0.1, min(float(timeout), 120.0))
+    if foreground:
+        target = int(foreground_window())
+        before = window_title(target)
+        target_pid = window_pid(target)
+        extra = {"foreground": True}
+
+        def probe():
+            current = int(foreground_window())
+            current_title = window_title(current)
+            # Ignore transient empty titles during a Chrome tab switch and
+            # unrelated apps stealing the foreground: both would otherwise
+            # report a useless "change".
+            same_app = window_pid(current) == target_pid
+            if same_app and current_title.strip() and (current != target or current_title != before):
+                return {"hwnd": current, "title": current_title}
+            return None
+    else:
+        target, before = _resolve_window(hwnd, title)
+        extra = {"foreground": False}
+
+        def probe():
+            if not user32.IsWindow(target):
+                return {"hwnd": target, "title": None, "closed": True}
+            current_title = window_title(target)
+            if current_title != before:
+                return {"hwnd": target, "title": current_title}
+            return None
+
+    change, waited, timed_out = poll_until(probe, timeout, interval)
+    if timed_out or not change:
+        current = window_title(target) if user32.IsWindow(target) else None
+        raise ToolError(
+            f"title of hwnd {target} did not change from {before!r} within {waited:.1f}s; "
+            f"current: {current!r}"
+        )
+    _audit(
+        "wait_title_change",
+        {"hwnd": target, "before": before, "after": change["title"], "waited_s": waited},
+    )
+    return json.dumps(
+        {"changed": True, "hwnd": change["hwnd"], "before": before,
+         "after": change["title"], "waited_s": waited, **extra},
         ensure_ascii=False,
     )
 
