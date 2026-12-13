@@ -93,6 +93,7 @@ from wincontrol_mcp.win32.window import (
     extended_frame_rect,
     find_window,
     focus_only,
+    foreground_window,
     is_maximized,
     is_minimized,
     list_windows,
@@ -179,6 +180,69 @@ def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
             )
         raise ValueError(f"no visible window matching {needle!r}{hint}; use window_list()")
     return found, window_title(found)
+
+
+def _foreground_info() -> tuple[int, str]:
+    wid = int(foreground_window())
+    return wid, (window_title(wid) if wid else "")
+
+
+def _input_target(hwnd: int | None, title: str, focus: bool) -> dict:
+    """Resolve an optional input target and report where the keys will land.
+
+    With focus=True a named target must actually reach the foreground;
+    otherwise the call fails instead of typing into whatever happens to be
+    in front. An unnamed target keeps the old "type into current focus"
+    behaviour.
+    """
+    target = None
+    target_title = ""
+    if hwnd is not None or (title or "").strip():
+        target, target_title = _resolve_window(hwnd, title)
+        if focus:
+            if is_minimized(target):
+                show_window(target, restore=True)
+                time.sleep(0.25)
+            if not focus_only(target):
+                time.sleep(0.15)
+                if not focus_only(target):
+                    raise ToolError(
+                        f"could not focus {target_title!r} (hwnd={target}); refusing to send "
+                        "input to whichever window happens to be in front - click it once, "
+                        "or pass focus=False to target the current foreground deliberately"
+                    )
+            time.sleep(0.1)
+    fg, fg_title = _foreground_info()
+    ctx = {
+        "target_hwnd": target,
+        "target_title": target_title or None,
+        "foreground_hwnd": fg,
+        "foreground_title": fg_title,
+    }
+    if target is not None and fg != target:
+        ctx["warning"] = (
+            f"target hwnd {target} is not foreground (foreground is {fg} {fg_title!r}); "
+            "input went to the foreground window"
+        )
+    return ctx
+
+
+def _input_result(ctx: dict, extra: dict) -> str:
+    """Finish the before/after foreground snapshot and serialise the reply."""
+    after_hwnd, after_title = _foreground_info()
+    result = {
+        **ctx,
+        **extra,
+        "foreground_after_hwnd": after_hwnd,
+        "foreground_after_title": after_title,
+    }
+    if after_hwnd != ctx["foreground_hwnd"]:
+        changed = (
+            f"foreground changed during injection: hwnd {ctx['foreground_hwnd']} -> "
+            f"{after_hwnd} {after_title!r}"
+        )
+        result["warning"] = f"{ctx['warning']}; {changed}" if ctx.get("warning") else changed
+    return json.dumps(result, ensure_ascii=False)
 
 
 def safe(fn):
@@ -494,27 +558,49 @@ def drag(x1: int, y1: int, x2: int, y2: int, steps: int = 12) -> str:
 
 @server.tool()
 @safe
-def type_text(text: str) -> str:
+def type_text(
+    text: str,
+    window: str = "",
+    hwnd: int | None = None,
+    focus: bool = True,
+) -> str:
     """Type text into the currently focused control using Unicode key events.
 
-    Works with Chinese and other scripts. Place focus first (click, or
-    focus_window) - this does not change focus itself.
+    Works with Chinese and other scripts. Pass `window` (title substring) or
+    `hwnd` to verify/force the destination first; focus=True fails instead of
+    typing into a different window when SetForegroundWindow is refused.
+    Returns the foreground hwnd/title seen before and after injection.
     """
     if not text:
         raise ValueError("text is empty")
+    ctx = _input_target(hwnd, window, focus)
     input_type_text(text, 0.015)
-    _audit("type_text", _text_payload(text))
-    return f"typed {len(text)} characters"
+    _audit(
+        "type_text",
+        {**_text_payload(text), "target_hwnd": ctx["target_hwnd"],
+         "foreground_hwnd": ctx["foreground_hwnd"]},
+    )
+    return _input_result(ctx, {"ok": True, "chars": len(text), "focus_requested": focus})
 
 
 @server.tool()
 @safe
-def press_key(keys: str) -> str:
+def press_key(
+    keys: str,
+    window: str = "",
+    hwnd: int | None = None,
+    focus: bool = True,
+) -> str:
     """Press a key or key combination.
 
     Examples: 'enter', 'esc', 'tab', 'space', 'delete', 'f5', 'up',
     'ctrl+c', 'alt+tab', 'win+r', 'ctrl+shift+esc'. Modifiers (ctrl, alt,
     shift, win) are held while the final key is pressed, then released.
+
+    Pass `window`/`hwnd` to send the combo to a specific window; focus=True
+    brings it forward first and fails if that is refused. The reply reports
+    the foreground hwnd/title before and after, so a key that landed in the
+    wrong window is visible instead of silent.
     """
     parts = [p for p in keys.split("+") if p.strip()]
     if not parts:
@@ -525,9 +611,14 @@ def press_key(keys: str) -> str:
     inputs.append(_key(main))
     inputs.append(_key(main, up=True))
     inputs.extend(_key(vk, up=True) for vk in reversed(mods))
+    ctx = _input_target(hwnd, window, focus)
     _send(inputs)
-    _audit("press_key", {"keys": keys})
-    return f"pressed {keys}"
+    _audit(
+        "press_key",
+        {"keys": keys, "target_hwnd": ctx["target_hwnd"],
+         "foreground_hwnd": ctx["foreground_hwnd"]},
+    )
+    return _input_result(ctx, {"ok": True, "keys": keys, "focus_requested": focus})
 
 
 @server.tool()

@@ -80,11 +80,14 @@ drag(x1, y1, x2, y2, steps=12)  # 左键按住拖动
 ### type_text / press_key
 
 ```text
-type_text(text)     # Unicode，含中文/emoji，按 UTF-16 代理对发送
-press_key(keys)     # "enter" "ctrl+c" "alt+tab" "win+r" "f5" ...
+type_text(text, window?, hwnd?, focus=True)   # Unicode，含中文/emoji
+press_key(keys, window?, hwnd?, focus=True)   # "enter" "ctrl+c" "alt+tab" "f5" ...
 ```
 
-`press_key` 的修饰键（ctrl/alt/shift/win）会按住，最后按主键后逆序释放。
+- `window`/`hwnd`：声明注入目标；`focus=True`（默认）先切前台，`SetForegroundWindow` 失败直接报错，不盲发
+- 返回 JSON：`target_hwnd`、`foreground_hwnd/title`、`foreground_after_hwnd/title`；前后不一致会带 `warning`
+- Chrome 地址栏用 `F6`（`ctrl+l` 可能被页面/输入法截走）
+- `press_key` 的修饰键（ctrl/alt/shift/win）会按住，最后按主键后逆序释放。
 
 ## 后台操作
 

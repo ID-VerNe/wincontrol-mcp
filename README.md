@@ -97,6 +97,7 @@ wincontrol_mcp/
 - 窗口类工具都接受 `hwnd=` 或 `title=`（二选一）；`hwnd` 不随标签页标题变化，长链路优先用它，用 `hwnd` 时 `title` 传空串。
 - `dexter_act` 的 1280×800 捕获框默认 `anchor="auto"`：窗口大于捕获框时居中，否则贴左上角。窗口在 1440p 上最大化时，贴左上角的框只到 y=800，目标在更下方就会全程 `impossible`。
 - `dexter_act` 连续 N 步（默认 8）`impossible`/`none` 会立即中止并返回 `aborted="target_outside_capture"`、`capture`、`window_rect`、`window_scale`，不再烧满 `max_seconds`，也不会在失败阶段扫动物理光标；失败/超时默认把光标放回调用起点（`restore_cursor=True`）。
+- `type_text` / `press_key` 也接受 `window=` 或 `hwnd=`，返回 `target_hwnd` 与注入前后的 `foreground_hwnd/title`；`focus=True`（默认）切前台失败会直接报错，不盲发。Chrome 地址栏用 **F6**，`ctrl+l` 可能被页面脚本截走。
 
 ## Dexter-1 接入
 
