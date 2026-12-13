@@ -56,7 +56,7 @@ dexter_act(instruction, window?, hwnd?, x?, y?, width?, height?,
 window(action, title?, hwnd?, pid?, visible_only=True, min_width=0,
        min_height=0, title_substr="", x?, y?, width?, height?,
        restore=False, maximize=False, state="normal", index=0,
-       force=False, timeout=3.0)
+       force=False, timeout=3.0, tab_title="")
 ```
 
 | action | 说明 |
@@ -67,6 +67,8 @@ window(action, title?, hwnd?, pid?, visible_only=True, min_width=0,
 | `state` | `normal` / `minimized` / `maximized`；`normal` 用 `SW_SHOWNORMAL`，不会回到之前的最大化 |
 | `close` | 先 `WM_CLOSE`；`force=True` 超时后终止进程；拒绝关键系统进程和无法验证 owner 的窗口 |
 | `to_monitor` | 移到 `system_info().monitors` 的 0-based `index` 工作区，保留尺寸并夹到工作区，居中 |
+| `tabs` / `tab_list` | 仅 Chromium：返回 `index/title/active/hwnd`；先尝试 UIA tab strip，失败回退顶层窗口标题 |
+| `activate_tab` / `tab_activate` | 按 `index` 或 `tab_title` 切换到目标 tab；`title` 是浏览器窗口选择器，`tab_title` 是标签页标题 |
 
 ### wait
 

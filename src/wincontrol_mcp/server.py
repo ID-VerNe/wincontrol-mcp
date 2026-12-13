@@ -7,7 +7,7 @@ Lets an AI agent see the screen and drive mouse/keyboard directly:
 - screenshot          capture the desktop, a region, or a window via
                       PrintWindow (source="window", occlusion-safe)
 - image_diff          pixel diff, changed ratio and union bbox
-- window              list/focus/rect/state/close/to_monitor
+- window              list/focus/rect/state/close/to_monitor/tabs/activate_tab
 - wait                open/closed/title polling
 - ui                  UIA tree/find/click
 - mouse               click/move/down/up/scroll/drag
@@ -67,6 +67,8 @@ from wincontrol_mcp.dexter.service import (
 )
 from wincontrol_mcp.win32 import background as background_mod
 from wincontrol_mcp.win32 import clipboard as clipboard_mod
+from wincontrol_mcp.win32.chrome import tab_activate as chrome_tab_activate
+from wincontrol_mcp.win32.chrome import tab_list as chrome_tab_list
 from wincontrol_mcp.win32.capture import encode_image as _encode_image
 from wincontrol_mcp.win32.capture import print_window as _print_window
 from wincontrol_mcp.win32.dpi import (
@@ -342,9 +344,13 @@ def safe(fn):
 server = MCPServer(
     name="wincontrol",
     instructions=(
-        "Control this Windows machine. Use dexter_act for clicks you locate visually; "
-        "use screenshot to inspect before/after. window, ui, mouse, keys, type_text, "
-        "clipboard, wait and background cover targeted actions. Coordinates are "
+        "Control this Windows machine. dexter_act is the DEFAULT click path: for "
+        "anything you identify visually, pass a short instruction and let the local "
+        "model locate it; never estimate pixel coordinates from a screenshot. Use "
+        "mouse only when you already have exact coordinates, and ui(action='click') "
+        "when an accessible name is available. screenshot inspects before/after. "
+        "window, keys, type_text, clipboard, wait and background cover targeted "
+        "actions; window(action='tabs') lists Chromium tabs. Coordinates are "
         "virtual-desktop physical pixels. Elevated windows reject input unless this "
         "server is elevated; system_info reports that. Mutating actions go to actions.log."
     ),
@@ -1700,12 +1706,15 @@ def window(
     index: int = 0,
     force: bool = False,
     timeout: float = 3.0,
+    tab_title: str = "",
 ) -> str:
-    """Window management: list, focus, rect, state, close or move to monitor.
+    """Window management: list, focus, rect, state, close, move to monitor,
+    or Chromium tabs.
 
     list: pid/visible_only/min_width/min_height/title_substr.
     focus: restore/maximize; rect: x,y,width,height; state: normal/minimized/maximized;
     close: force/timeout; to_monitor: index (0-based, as system_info reports).
+    tabs: Chromium tab_list for hwnd/title; activate_tab: index or tab_title.
     """
     action = (action or "").strip().lower()
     if action == "list":
@@ -1723,7 +1732,24 @@ def window(
         return close_window(title, hwnd=hwnd, force=force, timeout=timeout)
     if action in ("to_monitor", "move_to_monitor"):
         return move_to_monitor(title, index=index, hwnd=hwnd)
-    raise ValueError("action must be list, focus, rect, state, close or to_monitor")
+    if action in ("tabs", "tab_list"):
+        browser, _ = _resolve_window(hwnd, title)
+        data = chrome_tab_list(browser)
+        _audit("tab_list", {"browser_hwnd": browser, "tabs": len(data["tabs"])})
+        return json.dumps(data, ensure_ascii=False)
+    if action in ("activate_tab", "tab_activate"):
+        browser, _ = _resolve_window(hwnd, title)
+        data = chrome_tab_activate(
+            browser,
+            index=index if not tab_title else None,
+            tab_title=tab_title,
+        )
+        _audit("tab_activate", {"browser_hwnd": browser, "hwnd": data["hwnd"],
+                                "title": data["title"], "foreground": data["foreground"]})
+        return json.dumps(data, ensure_ascii=False)
+    raise ValueError(
+        "action must be list, focus, rect, state, close, to_monitor, tabs or activate_tab"
+    )
 
 
 @server.tool()
@@ -1783,7 +1809,7 @@ def dexter_act(
     mouse instruction ("Click the File menu.", "Click the Submit button.")
     and this tool finds the target with the local 0.8B model and executes
     the gesture (left/right click, scroll, move). Keyboard input stays with
-    press_key/type_text.
+    keys/type_text.
 
     Capture region: `window` (title substring) or `hwnd` focuses that window
     and captures a 1280x800 box over it. `anchor` picks where the box sits:

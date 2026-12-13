@@ -2,9 +2,10 @@
 
 Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 **Dexter-1 0.8B VLA** 模型做视觉点击：agent 只下"点哪里"的自然语言指令，不需要自己从截图里估坐标。
 
-- **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮
+- **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮；**视觉目标不要让 agent 自己算坐标**
 - **12 个精简工具**：变化检测、UIA、窗口、鼠标、键盘、剪贴板、等待、后台输入都按动作合并，避免几十个碎片工具占上下文
 - **后台操作**：`background(action="click|menu|scroll")` 不抢前台、不动物理光标（覆盖有限，见文档）
+- **Chromium tab**：`window(action="tabs")` 列出 Chrome/Edge 标签页，`window(action="activate_tab")` 按 index 或标题切换
 - **两种入口**：stdio MCP server，或同能力的 CLI（适合不能注册本地 MCP 的宿主）
 
 仅支持 Windows 10/11 + Python ≥ 3.10。运行时依赖 `mcp`、`Pillow` 和 `uiautomation`。
@@ -62,6 +63,7 @@ wincontrol_mcp/
 │   │   ├── input.py         # SendInput / mouse_event / Unicode 输入
 │   │   ├── capture.py       # PrintWindow 离屏渲染、PNG/JPEG 编码
 │   │   ├── background.py    # post 消息：background 的 click/menu/scroll
+│   │   ├── chrome.py        # Chromium tab 枚举/切换（UIA + 顶层窗口回退）
 │   │   └── process.py       # 提权查询、进程映像路径
 │   └── dexter/
 │       ├── service.py       # 按需启动、pid 接管、空闲停服
@@ -85,7 +87,7 @@ wincontrol_mcp/
 | `dexter_act` | **默认点击入口**：本地 0.8B 模型看图定位并点击/滚动 |
 | `screenshot` | 截桌面/区域/窗口；`source="window"` 用 PrintWindow 后台截窗，支持降采样、JPEG、`fingerprint` |
 | `image_diff` | 两张图逐像素比较，返回 changed_ratio、变化并集 bbox |
-| `window` | `action="list|focus|rect|state|close|to_monitor"`：枚举、前台、摆放、最小化/最大化、关闭、跨屏移动 |
+| `window` | `action="list|focus|rect|state|close|to_monitor|tabs|activate_tab"`：枚举、前台、摆放、最小化/最大化、关闭、跨屏移动；`tabs`/`activate_tab` 仅 Chromium |
 | `wait` | `action="open|closed|title"`：等窗口出现、关闭或标题变化，替代固定 sleep |
 | `ui` | `action="tree|find|click"`：UIA 查树、按可访问名定位、物理点击 |
 | `mouse` | `action="click|move|down|up|scroll|drag"`：鼠标全操作；click 支持 modifiers/count/interval |
@@ -101,6 +103,7 @@ wincontrol_mcp/
 
 - 所有坐标、`rect`、`capture` 都是**物理像素**（进程是 per-monitor v2 aware）。`window(action="list")` 的 `rect_logical` 是同一矩形在 96-DPI 逻辑空间的值，供 DPI-unaware 工具对照，不要拿它去点。
 - `window(action="list")` 按 z 序返回 `hwnd / state / rect / siblings`。Chrome 每个 tab 一个顶层窗口，同 `(pid, rect, class)` 只保留最前一条，其余放进 `siblings`。
+- `window(action="tabs", hwnd=...)` 仅接受 Chrome/Edge 等 Chromium 窗口，返回 `index/title/active/hwnd`；`window(action="activate_tab", hwnd=..., index=N)` 或 `tab_title="页面标题"` 切换。`title` 选浏览器窗口，`tab_title` 选标签页，别混用。
 - `window` / `ui` / `keys` / `type_text` / `wait` / `background` 都接受 `hwnd=` 或 `title=`（二选一）；`hwnd` 不随标签页标题变化，长链路优先用它，用 `hwnd` 时 `title` 传空串。
 - `dexter_act` 的 1280×800 捕获框默认 `anchor="auto"`：窗口大于捕获框时居中，否则贴左上角。窗口在 1440p 上最大化时，贴左上角的框只到 y=800，目标在更下方就会全程 `impossible`。
 - `dexter_act` 连续 N 步（默认 8）`impossible`/`none` 会立即中止并返回 `aborted="target_outside_capture"`、`capture`、`window_rect`、`window_scale`，不再烧满 `max_seconds`，也不会在失败阶段扫动物理光标；失败/超时默认把光标放回调用起点（`restore_cursor=True`）。

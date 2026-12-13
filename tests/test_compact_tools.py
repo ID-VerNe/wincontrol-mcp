@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from wincontrol_mcp import server
@@ -99,6 +101,18 @@ def test_window_routes_actions(monkeypatch):
     monkeypatch.setattr(server, "set_window_state", lambda *a, **k: calls.append(("state", a, k)) or "ok")
     monkeypatch.setattr(server, "close_window", lambda *a, **k: calls.append(("close", a, k)) or "ok")
     monkeypatch.setattr(server, "move_to_monitor", lambda *a, **k: calls.append(("move", a, k)) or "ok")
+    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (1, "Chrome"))
+    monkeypatch.setattr(
+        server, "chrome_tab_list",
+        lambda hwnd: {"browser_hwnd": hwnd, "tabs": [{"index": 0, "title": "A"}]},
+    )
+    monkeypatch.setattr(
+        server, "chrome_tab_activate",
+        lambda hwnd, index=None, tab_title="": {
+            "activated": True, "hwnd": hwnd, "index": index or 0,
+            "title": tab_title or "A", "foreground": True,
+        },
+    )
 
     server.window("list")
     server.window("focus", hwnd=1, restore=True)
@@ -106,6 +120,10 @@ def test_window_routes_actions(monkeypatch):
     server.window("state", hwnd=1, state="maximized")
     server.window("close", hwnd=1, force=True)
     server.window("to_monitor", hwnd=1, index=2)
+    tabs = json.loads(server.window("tabs", hwnd=1))
+    active = json.loads(server.window("activate_tab", hwnd=1, tab_title="A"))
+    assert tabs["tabs"][0]["title"] == "A"
+    assert active["title"] == "A"
     assert [c[0] for c in calls] == ["list", "focus", "rect", "state", "close", "move"]
 
 
