@@ -151,10 +151,19 @@ def test_auto_refuses_right_click_on_a_background_window(monkeypatch):
     monkeypatch.setattr(server, "click", lambda *a, **k: pytest.fail("must not click"))
     monkeypatch.setattr(server.uia_mod, "act", lambda *a, **k: pytest.fail("must not activate"))
 
-    with pytest.raises(ToolError) as excinfo:
-        server.click_element(name="Submit", button="right")
+    for kwargs in ({"button": "right"}, {"button": "middle"}, {"double": True}):
+        with pytest.raises(ToolError) as excinfo:
+            server.click_element(name="Submit", **kwargs)
+        assert "left click" in str(excinfo.value)
 
-    assert "left click" in str(excinfo.value)
+
+def test_dry_run_invoke_does_not_audit_a_value(monkeypatch):
+    monkeypatch.setenv("WINCONTROL_DRY_RUN", "1")
+
+    payload = json.loads(server.ui("invoke", hwnd=42, name="Submit"))
+
+    assert "len" not in payload
+    assert "preview" not in payload
 
 
 def test_pattern_mode_restores_minimized_window_without_activating(monkeypatch):

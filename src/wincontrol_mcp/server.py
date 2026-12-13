@@ -1465,11 +1465,13 @@ def pattern_element(
                 f"{element['name']!r} ({element['role']}) has no {action} pattern; "
                 f"supported: {', '.join(supported) or 'none'}"
             )
-        return _dry_run_result(
-            "ui_pattern", hwnd=wid, title=wtitle, pattern_action=action,
-            name=element["name"], role=element["role"], via=planned,
-            **_text_payload(text),
-        )
+        detail = {
+            "hwnd": wid, "title": wtitle, "pattern_action": action,
+            "name": element["name"], "role": element["role"], "via": planned,
+        }
+        if action == "set_value":
+            detail.update(_text_payload(text))
+        return _dry_run_result("ui_pattern", **detail)
     if is_minimized(wid):
         show_window(wid, restore=True, activate=False)
         time.sleep(0.25)

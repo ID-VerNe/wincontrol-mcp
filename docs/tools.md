@@ -95,7 +95,7 @@ wait(action, title?, hwnd?, state="visible", timeout=10,
 ```text
 ui(action, hwnd?, title?, name?, role?, depth=3, text_only=True,
    max_nodes=0, max_depth=8, timeout=0, button="left",
-   double=False, focus=True, mode="auto", value="")
+   double=False, focus=True, mode="auto", value=None)
 ```
 
 | action | 说明 |
