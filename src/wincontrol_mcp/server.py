@@ -65,6 +65,7 @@ from wincontrol_mcp.win32.capture import encode_image as _encode_image
 from wincontrol_mcp.win32.capture import print_window as _print_window
 from wincontrol_mcp.win32.dpi import (
     enable_dpi_awareness,
+    monitors,
     primary_screen,
     process_awareness,
     virtual_screen,
@@ -88,16 +89,17 @@ from wincontrol_mcp.win32.structures import (
     user32,
 )
 from wincontrol_mcp.win32.window import (
-    enum_windows,
+    extended_frame_rect,
     find_window,
     focus_only,
-    foreground_window,
     is_maximized,
     is_minimized,
+    list_windows,
     set_window_rect as window_set_rect,
     show_window,
-    window_pid,
+    window_candidates,
     window_rect,
+    window_title,
 )
 
 enable_dpi_awareness()
@@ -153,6 +155,29 @@ def _check_bounds(x: int, y: int) -> None:
     vx, vy, vw, vh = virtual_screen()
     if not (vx <= x < vx + vw and vy <= y < vy + vh):
         raise ValueError(f"({x}, {y}) is outside the virtual desktop [{vx}, {vy}, {vx + vw}, {vy + vh}]")
+
+
+def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
+    """Resolve hwnd/title (exactly one) to a live window and its current title."""
+    needle = (title or "").strip()
+    if hwnd is not None and needle:
+        raise ValueError("pass either hwnd or title, not both")
+    if hwnd is None and not needle:
+        raise ValueError("pass hwnd or title")
+    if hwnd is not None:
+        if not user32.IsWindow(hwnd):
+            raise ValueError(f"hwnd {hwnd} is not a valid window")
+        return int(hwnd), window_title(hwnd)
+    found = find_window(needle)
+    if found is None:
+        cands = window_candidates(needle)
+        hint = ""
+        if cands:
+            hint = "; closest: " + ", ".join(
+                f"{c['title']!r} (hwnd={c['hwnd']}, pid={c['pid']}, {c['state']})" for c in cands
+            )
+        raise ValueError(f"no visible window matching {needle!r}{hint}; use window_list()")
+    return found, window_title(found)
 
 
 def safe(fn):
@@ -211,14 +236,15 @@ def screenshot(
     max_side: int = 0,
     fmt: str = "png",
     quality: int = 90,
+    hwnd: int | None = None,
 ) -> list[TextContent | ImageContent]:
     """Capture the screen and return it as an image.
 
     For looking and for verifying what happened - do NOT estimate click
     coordinates from the image; hand the target to dexter_act() instead.
 
-    Region selection, in priority order: `window` (title substring -> that
-    window's rectangle), explicit x/y/width/height, or the whole virtual
+    Region selection, in priority order: `window` (title substring) or `hwnd`
+    (that window's frame), explicit x/y/width/height, or the whole virtual
     desktop (all monitors). max_side>0 downscales the longest edge so a
     multi-monitor grab stays small in the agent's context; fmt='jpeg' with
     quality shrinks the payload further. The text part reports the captured
@@ -227,13 +253,13 @@ def screenshot(
     """
     vx, vy, vw, vh = virtual_screen()
     area = (x, y, width, height)
-    if not window and any(v is not None for v in area) and not all(v is not None for v in area):
+    if not window and hwnd is None and any(v is not None for v in area) and not all(
+        v is not None for v in area
+    ):
         raise ValueError("x/y/width/height must be given together")
-    if window:
-        hwnd = find_window(window)
-        if hwnd is None:
-            raise ValueError(f"no visible window matching {window!r}; use window_list()")
-        left, top, right, bottom = window_rect(hwnd)
+    if window or hwnd is not None:
+        wid, wtitle = _resolve_window(hwnd, window)
+        left, top, right, bottom = extended_frame_rect(wid)
         bbox = (max(vx, left), max(vy, top), min(vx + vw, right), min(vy + vh, bottom))
     elif all(v is not None for v in area):
         x0 = max(vx, min(int(x), vx + vw))
@@ -245,8 +271,8 @@ def screenshot(
         bbox = (vx, vy, vx + vw, vy + vh)
 
     if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
-        if window:
-            raise ValueError(f"window {window!r} is off-screen or minimized; restore it first")
+        if window or hwnd is not None:
+            raise ValueError(f"window {wtitle!r} is off-screen or minimized; restore it first")
         raise ValueError(f"empty capture region {bbox}")
 
     img = ImageGrab.grab(bbox=bbox, all_screens=True)
@@ -274,6 +300,7 @@ def window_image(
     max_side: int = 0,
     fmt: str = "png",
     quality: int = 90,
+    hwnd: int | None = None,
 ) -> list[TextContent | ImageContent]:
     """Capture a window's pixels WITHOUT focusing it (background capture).
 
@@ -285,19 +312,17 @@ def window_image(
     the screen (that requires the window to be visible). max_side / fmt /
     quality behave like screenshot().
     """
-    hwnd = find_window(title)
-    if hwnd is None:
-        raise ValueError(f"no visible window matching {title!r}; use window_list()")
-    img = _print_window(hwnd)
+    wid, wtitle = _resolve_window(hwnd, title)
+    img = _print_window(wid)
     source = "printwindow (background, occluded-safe)"
     if img is None:
-        if is_minimized(hwnd):
-            raise ValueError(f"window {title!r} is minimized; restore it first (focus_window)")
-        left, top, right, bottom = window_rect(hwnd)
+        if is_minimized(wid):
+            raise ValueError(f"window {wtitle!r} is minimized; restore it first (focus_window)")
+        left, top, right, bottom = extended_frame_rect(wid)
         vx, vy, vw, vh = virtual_screen()
         bbox = (max(vx, left), max(vy, top), min(vx + vw, right), min(vy + vh, bottom))
         if bbox[2] <= bbox[0] or bbox[3] <= bbox[1]:
-            raise ValueError(f"window {title!r} is off-screen and PrintWindow rendered nothing")
+            raise ValueError(f"window {wtitle!r} is off-screen and PrintWindow rendered nothing")
         img = ImageGrab.grab(bbox=bbox, all_screens=True)
         source = "screen-grab fallback (window must be visible)"
     src_w, src_h = img.size
@@ -306,7 +331,7 @@ def window_image(
     size_note = f"{src_w}x{src_h}"
     if (out_w, out_h) != (src_w, src_h):
         size_note += f" (downscaled to {out_w}x{out_h})"
-    info = f"window {title!r}: {size_note} px via {source}; window not focused"
+    info = f"window {wtitle!r}: {size_note} px via {source}; window not focused"
     return [
         TextContent(type="text", text=info),
         ImageContent(type="image", data=base64.b64encode(payload).decode("ascii"), mime_type=mime),
@@ -316,7 +341,13 @@ def window_image(
 @server.tool()
 @safe
 def bg_click(
-    title: str, x: int, y: int, button: str = "left", double: bool = False, menu: bool = False
+    title: str,
+    x: int,
+    y: int,
+    button: str = "left",
+    double: bool = False,
+    menu: bool = False,
+    hwnd: int | None = None,
 ) -> str:
     """Post a synthetic mouse click straight into a window's message queue.
 
@@ -332,21 +363,20 @@ def bg_click(
     title-bar controls). Native menus hit-test in screen coordinates via
     WM_NCLBUTTONDOWN/UP with HTMENU, so client messages never reach them.
     """
-    hwnd = find_window(title)
-    if hwnd is None:
-        raise ValueError(f"no visible window matching {title!r}; use window_list()")
-    posted = background.click(hwnd, x, y, button=button, double=double, menu=menu)
-    _audit("bg_click", {"title": title, "screen": [x, y], "client": posted["client"],
-                        "button": button, "double": double, "menu": menu})
+    wid, wtitle = _resolve_window(hwnd, title)
+    posted = background.click(wid, x, y, button=button, double=double, menu=menu)
+    _audit("bg_click", {"title": wtitle, "hwnd": wid, "screen": [x, y],
+                        "client": posted["client"], "button": button,
+                        "double": double, "menu": menu})
     return (
-        f"posted {button}{' double' if double else ''} click ({posted['target']}) to {title!r} "
+        f"posted {button}{' double' if double else ''} click ({posted['target']}) to {wtitle!r} "
         f"at ({x}, {y}); physical cursor untouched, window not focused"
     )
 
 
 @server.tool()
 @safe
-def bg_menu(title: str, path: str) -> str:
+def bg_menu(title: str, path: str, hwnd: int | None = None) -> str:
     """Execute a native menu item in the background by its menu path.
 
     Native menu bars live in the non-client area; posted mouse messages do not
@@ -359,35 +389,32 @@ def bg_menu(title: str, path: str) -> str:
     Captions may carry accelerator suffixes ("文件(F)"); a part matches when
     it is a prefix of, or contained in, the caption (case-insensitive).
     """
-    hwnd = find_window(title)
-    if hwnd is None:
-        raise ValueError(f"no visible window matching {title!r}; use window_list()")
-    matched = background.menu_command(hwnd, path)
-    _audit("bg_menu", {"title": title, "path": path, "matched": matched["matched"],
-                       "item_id": matched["item_id"]})
+    wid, wtitle = _resolve_window(hwnd, title)
+    matched = background.menu_command(wid, path)
+    _audit("bg_menu", {"title": wtitle, "hwnd": wid, "path": path,
+                       "matched": matched["matched"], "item_id": matched["item_id"]})
     return (
         f"posted WM_COMMAND id={matched['item_id']} for menu path "
-        f"{' -> '.join(matched['matched'])} on {title!r}; no popup, no mouse, window not focused"
+        f"{' -> '.join(matched['matched'])} on {wtitle!r}; no popup, no mouse, window not focused"
     )
 
 
 @server.tool()
 @safe
-def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = None) -> str:
+def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = None,
+              hwnd: int | None = None) -> str:
     """Post wheel events into a window's message queue (background scrolling).
 
     Same reach as bg_click: conventional Win32 windows yes, GPU-composited /
     Chromium apps often no. amount in wheel ticks (positive up, negative down).
     x, y are physical desktop coordinates; default to the window's center.
     """
-    hwnd = find_window(title)
-    if hwnd is None:
-        raise ValueError(f"no visible window matching {title!r}; use window_list()")
-    posted = background.scroll(hwnd, amount, x, y)
+    wid, wtitle = _resolve_window(hwnd, title)
+    posted = background.scroll(wid, amount, x, y)
     sx, sy = posted["screen"]
     cx, cy = posted["client"]
-    _audit("bg_scroll", {"title": title, "screen": [sx, sy], "amount": amount})
-    return f"posted {amount} wheel ticks to {title!r} at client ({cx}, {cy}); cursor untouched"
+    _audit("bg_scroll", {"title": wtitle, "hwnd": wid, "screen": [sx, sy], "amount": amount})
+    return f"posted {amount} wheel ticks to {wtitle!r} at client ({cx}, {cy}); cursor untouched"
 
 
 @server.tool()
@@ -504,69 +531,85 @@ def press_key(keys: str) -> str:
 
 @server.tool()
 @safe
-def window_list() -> str:
-    """List visible windows: title, pid, rectangle [left, top, right, bottom],
-    and which one is currently in the foreground."""
-    fg = foreground_window()
+def window_list(
+    pid: int | None = None,
+    visible_only: bool = True,
+    min_width: int = 0,
+    min_height: int = 0,
+    title_substr: str = "",
+) -> str:
+    """List top-level windows in z-order with hwnd, state and physical rect.
+
+    Chrome builds one top-level window per tab; duplicates sharing
+    (pid, rect, class) are collapsed into the front-most entry and the extra
+    handles are listed under `siblings`. `rect` is physical pixels;
+    `rect_logical` is the same rectangle in 96-DPI logical pixels (what
+    DPI-unaware tools report). visible_only=False also returns hidden and
+    minimized windows. Filters apply after dedup; `z=0` is the front-most
+    window.
+    """
     rows = []
-
-    def cb(hwnd, title):
-        left, top, right, bottom = window_rect(hwnd)
-        rows.append(
-            {
-                "title": title,
-                "pid": window_pid(hwnd),
-                "rect": [left, top, right, bottom],
-                "foreground": hwnd == fg,
-            }
-        )
-
-    enum_windows(cb)
+    for row in list_windows(include_hidden=not visible_only):
+        if visible_only and row["state"] == "minimized":
+            continue
+        if pid is not None and row["pid"] != pid:
+            continue
+        if title_substr and title_substr.lower() not in row["title"].lower():
+            continue
+        width = row["rect"][2] - row["rect"][0]
+        height = row["rect"][3] - row["rect"][1]
+        if width < min_width or height < min_height:
+            continue
+        rows.append(row)
     return json.dumps(rows, ensure_ascii=False, indent=2)
 
 
 @server.tool()
 @safe
-def focus_window(title: str, restore: bool = False, maximize: bool = False) -> str:
-    """Bring the window whose title contains `title` (case-insensitive) to the
-    foreground. restore/maximize adjust the window state before focusing."""
-    hwnd = find_window(title)
-    if hwnd is None:
-        raise ValueError(f"no visible window matching {title!r}; use window_list() to see what is open")
-    show_window(hwnd, restore=restore, maximize=maximize)
-    ok = focus_only(hwnd)
-    _audit("focus_window", {"title": title, "hwnd": hwnd, "ok": bool(ok)})
-    return f"focused window {title!r} (hwnd={hwnd}, SetForegroundWindow={'ok' if ok else 'blocked'})"
+def focus_window(
+    title: str, restore: bool = False, maximize: bool = False, hwnd: int | None = None
+) -> str:
+    """Bring the window matching `title` (substring) or `hwnd` to the foreground.
+    restore/maximize adjust the window state before focusing."""
+    wid, wtitle = _resolve_window(hwnd, title)
+    show_window(wid, restore=restore, maximize=maximize)
+    ok = focus_only(wid)
+    _audit("focus_window", {"title": wtitle, "hwnd": wid, "ok": bool(ok)})
+    return (
+        f"focused window {wtitle!r} (hwnd={wid}, "
+        f"SetForegroundWindow={'ok' if ok else 'blocked'})"
+    )
 
 
 @server.tool()
 @safe
-def set_window_rect(title: str, x: int, y: int, width: int, height: int) -> str:
-    """Move/resize the window whose title contains `title` to (x, y, width, height).
+def set_window_rect(
+    title: str, x: int, y: int, width: int, height: int, hwnd: int | None = None
+) -> str:
+    """Move/resize the window matching `title` (substring) or `hwnd` to
+    (x, y, width, height).
 
     Coordinates are physical pixels of the virtual desktop (per-monitor DPI
     aware), so a window can be placed on any monitor. Z-order is left
     unchanged. Useful to park a target window on the primary monitor before
     dexter_act() captures it.
     """
-    hwnd = find_window(title)
-    if hwnd is None:
-        raise ValueError(f"no visible window matching {title!r}; use window_list() to see what is open")
+    wid, wtitle = _resolve_window(hwnd, title)
     # A maximized window ignores SetWindowPos sizes, and the restore animation
     # overrides an immediate SetWindowPos: un-maximize and let it settle first.
-    if is_maximized(hwnd):
-        show_window(hwnd, restore=True)
+    if is_maximized(wid):
+        show_window(wid, restore=True)
         time.sleep(0.35)
-    ok = window_set_rect(hwnd, x, y, width, height)
+    ok = window_set_rect(wid, x, y, width, height)
     time.sleep(0.2)
-    left, top, right, bottom = window_rect(hwnd)
+    left, top, right, bottom = window_rect(wid)
     _audit(
         "set_window_rect",
-        {"title": title, "hwnd": hwnd, "rect": [x, y, width, height],
+        {"title": wtitle, "hwnd": wid, "rect": [x, y, width, height],
          "actual": [left, top, right - left, bottom - top], "ok": bool(ok)},
     )
     return (
-        f"set window {title!r} to ({left}, {top}, {right - left}, {bottom - top}) "
+        f"set window {wtitle!r} to ({left}, {top}, {right - left}, {bottom - top}) "
         f"(SetWindowPos={'ok' if ok else 'failed'})"
     )
 
@@ -582,7 +625,8 @@ def cursor_pos() -> str:
 @server.tool()
 @safe
 def system_info() -> str:
-    """Screen layout, DPI awareness, elevation state and cursor position.
+    """Screen layout, monitor DPI scales, DPI awareness, elevation state and
+    cursor position. All rectangles are physical pixels.
 
     elevation=false means this server process is NOT elevated, so it cannot
     inject input into admin/high-integrity windows (UIPI).
@@ -593,6 +637,7 @@ def system_info() -> str:
         {
             "virtual_desktop": {"x": vx, "y": vy, "width": vw, "height": vh},
             "primary_monitor": {"width": primary_screen()[0], "height": primary_screen()[1]},
+            "monitors": monitors(),
             "cursor": [cx, cy],
             "dpi_awareness": process_awareness(),
             "elevated": is_elevated(),
@@ -615,6 +660,7 @@ def dexter_act(
     type_after: str = "",
     press_enter: bool = False,
     max_seconds: float = 30.0,
+    hwnd: int | None = None,
 ) -> str:
     """Let the local Dexter-1 0.8B VLA model locate and click for you.
 
@@ -625,8 +671,8 @@ def dexter_act(
     the gesture (left/right click, scroll, move). Keyboard input stays with
     press_key/type_text.
 
-    Capture region: `window` (title substring) focuses that window and
-    captures a 1280x800 box anchored at its top-left; explicit x/y/width/
+    Capture region: `window` (title substring) or `hwnd` focuses that window
+    and captures a 1280x800 box anchored at its top-left; explicit x/y/width/
     height captures a 1280x800 box centered on that area; otherwise the
     primary screen's top-left. The box may sit on any monitor (negative
     coordinates too) and is always slid back inside the virtual desktop.
@@ -640,14 +686,21 @@ def dexter_act(
     max_seconds = max(5.0, min(float(max_seconds), 120.0))
     if window and any(v is not None for v in area):
         raise ValueError("pass either window= or x/y/width/height, not both")
-    if not window and any(v is not None for v in area) and not all(v is not None for v in area):
+    if hwnd is not None and any(v is not None for v in area):
+        raise ValueError("pass either hwnd= or x/y/width/height, not both")
+    if hwnd is not None and window:
+        raise ValueError("pass either window= or hwnd=, not both")
+    if not window and hwnd is None and any(v is not None for v in area) and not all(
+        v is not None for v in area
+    ):
         raise ValueError("x/y/width/height must be given together")
     if not instruction.strip():
         raise ValueError("instruction is empty")
     # Cheap validation before the 35-55s cold start: a typo in the window
     # title must fail immediately, not after the model has been loaded.
-    if window and find_window(window) is None:
-        raise ValueError(f"no visible window matching {window!r}; use window_list()")
+    target_hwnd = None
+    if window or hwnd is not None:
+        target_hwnd, _target_title = _resolve_window(hwnd, window)
 
     if not os.path.exists(DEXTER_PYTHON) or not os.path.exists(DEXTER_DRIVER):
         raise ToolError(f"Dexter-1 driver/venv not found under {DEXTER_SERVER_DIR}")
@@ -661,21 +714,20 @@ def dexter_act(
         """Slide the w x h capture box so it contains (ax, ay), on desktop."""
         return min(max(ax, vx), vx + vw - w), min(max(ay, vy), vy + vh - h)
 
-    if window:
-        hwnd = find_window(window)
-        if hwnd is None:
-            raise ValueError(f"no visible window matching {window!r}; use window_list()")
-        if is_minimized(hwnd):
+    if target_hwnd is not None:
+        wid = target_hwnd
+        wtitle = window_title(wid)
+        if is_minimized(wid):
             # A minimized window has no rendered content; restore before the
             # capture or the model sees the desktop behind it.
-            show_window(hwnd, restore=True)
+            show_window(wid, restore=True)
             time.sleep(0.35)
-        left, top, _right, _bottom = window_rect(hwnd)
-        if not focus_only(hwnd):
+        left, top, _right, _bottom = extended_frame_rect(wid)
+        if not focus_only(wid):
             time.sleep(0.1)
-            if not focus_only(hwnd):
+            if not focus_only(wid):
                 raise ToolError(
-                    f"could not bring {window!r} to the foreground (SetForegroundWindow "
+                    f"could not bring {wtitle!r} to the foreground (SetForegroundWindow "
                     "refused); click the window once or focus it manually, then retry"
                 )
         time.sleep(0.25)
@@ -745,6 +797,7 @@ def dexter_act(
             {
                 "instruction": instruction,
                 "window": window,
+                "hwnd": target_hwnd,
                 "capture": [cx, cy, w, h],
                 "executed": result.get("executed"),
                 "finished": result.get("finished"),

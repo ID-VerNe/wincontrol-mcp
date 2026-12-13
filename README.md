@@ -90,6 +90,12 @@ wincontrol_mcp/
 
 参数、返回值和实测边界见 [docs/tools.md](docs/tools.md)。
 
+### 坐标系与窗口句柄
+
+- 所有坐标、`rect`、`capture` 都是**物理像素**（进程是 per-monitor v2 aware）。`window_list` 的 `rect_logical` 是同一矩形在 96-DPI 逻辑空间的值，供 DPI-unaware 工具对照，不要拿它去点。
+- `window_list` 按 z 序返回 `hwnd / state / rect / siblings`。Chrome 每个 tab 一个顶层窗口，同 `(pid, rect, class)` 只保留最前一条，其余放进 `siblings`。
+- 窗口类工具都接受 `hwnd=` 或 `title=`（二选一）；`hwnd` 不随标签页标题变化，长链路优先用它，用 `hwnd` 时 `title` 传空串。
+
 ## Dexter-1 接入
 
 `dexter_act` 需要本机跑一个 Dexter-1 服务：
@@ -110,6 +116,8 @@ wincontrol_mcp/
 | `WINCONTROL_DEXTER_DRIVER` | 驱动脚本 | 包内 `dexter/driver.py` |
 | `WINCONTROL_DEXTER_PYTHON` | dexter venv 解释器 | `<server>/.venv/Scripts/python.exe` |
 | `WINCONTROL_DEXTER_HOST` / `_PORT` | 服务地址 | `127.0.0.1` / `8765` |
+| `WINCONTROL_AUDIT_TEXT` | `full` 时审计日志记录 `type_text` 原文 | 脱敏（len + 首尾字符） |
+| `WINCONTROL_AUDIT_MAX_MB` | `actions.log` 轮转阈值，保留 3 份备份 | `5` |
 | `WINCONTROL_DEXTER_DEVICE` | 推理设备 | `cuda:0` |
 | `WINCONTROL_DEXTER_AUTOSTART` | 未监听时自动拉起（`0` 关闭） | `1` |
 | `WINCONTROL_DEXTER_IDLE_STOP` | 空闲多少秒停服（`0` 不停） | `600` |

@@ -110,13 +110,15 @@ post `WM_MOUSEMOVE` + `WM_MOUSEWHEEL`；不传坐标时用窗口中心。
 
 ## 窗口与系统
 
+坐标一律是物理像素；`window_list` 额外给出 `rect_logical`（96-DPI 逻辑空间）供 DPI-unaware 工具对照。
+
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `window_list` | — | 标题、pid、rect、是否前台 |
-| `focus_window` | `title, restore=False, maximize=False` | 切前台，可恢复/最大化 |
-| `set_window_rect` | `title, x, y, width, height` | 先解除最大化再落位，回读真实矩形 |
+| `window_list` | `pid=None, visible_only=True, min_width=0, min_height=0, title_substr=""` | z 序返回 hwnd/state/rect/rect_logical/siblings；同 (pid, rect, class) 去重，Chrome tab 只留最前一条 |
+| `focus_window` | `title, restore=False, maximize=False, hwnd=None` | 切前台，可恢复/最大化；`hwnd` 与 `title` 二选一 |
+| `set_window_rect` | `title, x, y, width, height, hwnd=None` | 先解除最大化再落位，回读真实矩形 |
 | `cursor_pos` | — | 当前光标 |
-| `system_info` | — | 虚拟桌面、主屏、DPI、提权、光标 |
+| `system_info` | — | 虚拟桌面、monitors(rect/work_area/dpi/scale/primary)、DPI awareness、提权、光标 |
 
 ## 后台能力矩阵
 
