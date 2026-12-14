@@ -2,7 +2,7 @@
 
 ## 设计原则
 
-服务只暴露 **12 个工具**。窗口、UIA、鼠标、键盘、等待等原先的碎片工具已按 `action` 合并；参数和返回值仍保持 JSON/文本可读。需要具体动作时先看对应工具的 `action`。
+服务只暴露 **13 个工具**。窗口、UIA、鼠标、键盘、等待等原先的碎片工具已按 `action` 合并；参数和返回值仍保持 JSON/文本可读。需要具体动作时先看对应工具的 `action`。
 
 窗口类参数统一为 `title`（标题子串）或 `hwnd`（二选一）；长链路优先传 `hwnd`，避免标题随页面变化。所有坐标、`bbox`、`rect` 都是**虚拟桌面物理像素**。
 
@@ -53,6 +53,10 @@ dexter_act(instruction, window?, hwnd?, x?, y?, width?, height?,
 - `dry_run=True` 只返回计划目标，不点击
 - 连续 N 步 `impossible`/`none` 会提前中止，返回 `aborted="target_outside_capture"` 与捕获信息
 - 失败/超时默认把光标放回调用起点
+- 返回新增 `title_before` / `title_after`、`foreground_after`、`cursor_after`、`element_after` 与 `element_after_status`（用于回答「到底点中了什么」）：
+  - `element_after`：最后一个点击/滚轮落点下的 UIA 元素（`role/name/automation_id/bbox/patterns`）。
+  - `element_after_status`：`found`（取到了元素）/ `no_element_at_point`（落点无控件，如自绘画布、游戏）/ `no_gesture`（本轮没有点击或滚轮）/ `uia_unavailable`（UIA 查询失败，`element_after_error` 给原因）。
+  - `cursor_after` 是**手势结束时**的物理光标位置；失败/中止触发的 `restore_cursor` 回滚发生在返回之后，不会体现在该字段里。
 
 ## 窗口与等待
 
@@ -87,6 +91,45 @@ wait(action, title?, hwnd?, state="visible", timeout=10,
 - `action="closed"`：等 `IsWindow` 销毁
 - `action="title"`：等指定窗口标题变化；`title` 是窗口选择器，不是期望标题；按 `hwnd` 监视时不要同时传 `title`，`foreground=True` 监视前台窗口
 - 轮询间隔夹到 0.02–1.0s；超时报最后状态和相近标题
+
+## 断言
+
+### expect
+
+```text
+expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
+       name?, role?, value?, value_contains?, x?, y?, width?, height?,
+       baseline?, fingerprint?, changed?, threshold=16, pid?, process?,
+       running=True, timeout=0, interval=0.1, max_depth=8,
+       evidence=True, raise_on_fail=False)
+```
+
+只读断言：不聚焦、不点击、不输入。返回一个 JSON：
+
+```json
+{"ok": false, "kind": "element", "decidable": true, "expected": {"name": "New folder", "exists": true},
+ "actual": {"found": false, "candidates": [{"name": "Old folder", "role": "ListItem"}]},
+ "elapsed_s": 0.12,
+ "evidence": {"screenshot": "var/evidence/20261214_103000_123_element.png",
+              "uia": "var/evidence/20261214_103000_123_element_uia.json",
+              "foreground": {"hwnd": 1234, "title": "Downloads", "pid": 4242}}}
+```
+
+| kind | 必填 | 说明 |
+|---|---|---|
+| `window` | `hwnd` 或 `title` | `exists` / `state` / `title_contains`；`state="visible"` 排除 minimized/hidden |
+| `element` | `hwnd`/`title` + `name` | `exists`；带 `value`/`value_contains` 时读 `ValuePattern.Value`，没有 ValuePattern 时 `value_error` 说明原因 |
+| `region` | `x/y/width/height` | `fingerprint` 精确比对；`baseline` + `changed=True/False` 做像素变化断言；`threshold` 是逐通道差阈值 |
+| `process` | `pid` 或 `process` | 按 `tasklist` 的 image name 判断 `running`；`process="explorer"` 自动补 `.exe` |
+
+- `timeout>0` 时 `window` / `element` / `process` 轮询到**完整谓词**成立或超时，而不是"窗口一出现就返回"：`state`/`title_contains`/`value`/`running` 每轮重新判定。`region` 不轮询。`window` 的 `exists=False` 会等窗口消失，`element` 的 `exists=False` 会等控件消失。
+- `element` **每轮重新解析目标窗口**，所以对话框还没弹出时会一直等到它出现（`timeout` 生效），不会一上来就判失败；窗口确实不存在时按"控件不存在"处理（`exists=False` 立刻成立），放弃时 `actual.note` 里带最近似候选（`closest: ...`），轮询途中不反复打分。
+- 探针本身失败（窗口枚举/UIA 抛错、`tasklist` 不可读）时结果顶层 `decidable=false`，`actual.error` / `actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"不存在"**，`exists=False` / `running=False` 一律不成立，不要按"已关闭/已退出"处理。三类 kind 用同一策略：重试 3 次（`interval` 间隔）后仍不可判定就返回，不会把整个 `timeout` 耗在反复探测上。
+- `baseline` 读不了（路径写错、文件损坏、尺寸不一致）属于输入问题，直接 `ToolError`，不会伪装成 `ok=false`——否则 agent 会把"比对不了"读成"画面变了"。
+- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 **组**证据（`WINCONTROL_EVIDENCE_KEEP` 可调，坏值回落默认），超出按 mtime + 文件名淘汰最旧的整组，PNG 与它的 `_uia.json` 不会被拆散。升级前留下的旧证据可能按不同 stamp 分组，只影响淘汰顺序，不影响正确性。
+- `WINCONTROL_DRY_RUN=1` 下不写证据（整条路径只读）。
+- `raise_on_fail=True` 把失败变成 `ToolError`，内容仍是上面的 JSON；默认返回 `ok=false`，让 agent 自己分支或重试。
+- **参数错误与断言失败严格分开**：`ok=false` 只表示"UI 不在期望状态"或"探针无法判定"。`width/height ≤ 0`、bbox 超出虚拟桌面、`region` 既无 `fingerprint` 也无 `baseline`、`fingerprint` 与 `baseline` 同时给（精确比对与变化比对不可能同时成立）、`baseline` 不可读/尺寸不一致、`window`/`element` 不传 `hwnd`/`title`、`hwnd` 与 `title` 同时传 → 直接 `ToolError`，不会被伪装成一个断言失败。
 
 ## UI Automation
 

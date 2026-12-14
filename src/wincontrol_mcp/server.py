@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import io
 import json
 import os
 import subprocess
@@ -57,7 +58,7 @@ from PIL import ImageGrab
 from wincontrol_mcp import uia as uia_mod
 from wincontrol_mcp import vision as vision_mod
 from wincontrol_mcp.audit import audit as _audit, text_payload as _text_payload
-from wincontrol_mcp.config import SERVER_STDERR_LOG
+from wincontrol_mcp.config import EVIDENCE_DIR, SERVER_STDERR_LOG
 from wincontrol_mcp.dexter.service import (
     DEXTER_CAPTURE_H,
     DEXTER_CAPTURE_W,
@@ -122,6 +123,7 @@ from wincontrol_mcp.win32.window import (
     set_window_state as window_set_state,
     show_window,
     window_candidates,
+    window_class,
     window_pid,
     window_rect,
     window_state,
@@ -228,8 +230,24 @@ def _dry_run_result(action: str, **detail) -> str:
     )
 
 
-def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
-    """Resolve hwnd/title (exactly one) to a live window and its current title."""
+def _window_absent(msg: str) -> ValueError:
+    """A ValueError tagged as "the window is not there" (a decidable negative).
+
+    ``_probe_window`` reads the tag to tell "absent" from "the lookup failed";
+    the exception type stays ValueError so callers and messages are unchanged.
+    """
+    err = ValueError(msg)
+    err.absent = True
+    return err
+
+
+def _resolve_window(hwnd: int | None, title: str, explain: bool = True) -> tuple[int, str]:
+    """Resolve hwnd/title (exactly one) to a live window and its current title.
+
+    ``explain`` adds the closest-match hint to the "not found" error. Polling
+    callers pass False: scoring every visible window on every poll is wasted
+    work, and the hint is only useful on the probe that gives up.
+    """
     needle = (title or "").strip()
     if hwnd is not None and needle:
         raise ValueError("pass either hwnd or title, not both")
@@ -237,23 +255,165 @@ def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
         raise ValueError("pass hwnd or title")
     if hwnd is not None:
         if not user32.IsWindow(hwnd):
-            raise ValueError(f"hwnd {hwnd} is not a valid window")
+            raise _window_absent(f"hwnd {hwnd} is not a valid window")
         return int(hwnd), window_title(hwnd)
     found = find_window(needle)
     if found is None:
-        cands = window_candidates(needle)
         hint = ""
-        if cands:
-            hint = "; closest: " + ", ".join(
-                f"{c['title']!r} (hwnd={c['hwnd']}, pid={c['pid']}, {c['state']})" for c in cands
-            )
-        raise ValueError(f"no visible window matching {needle!r}{hint}; use window_list()")
+        if explain:
+            cands = window_candidates(needle)
+            if cands:
+                hint = "; closest: " + ", ".join(
+                    f"{c['title']!r} (hwnd={c['hwnd']}, pid={c['pid']}, {c['state']})"
+                    for c in cands
+                )
+        raise _window_absent(f"no visible window matching {needle!r}{hint}; use window_list()")
     return found, window_title(found)
 
 
 def _foreground_info() -> tuple[int, str]:
     wid = int(foreground_window())
     return wid, (window_title(wid) if wid else "")
+
+
+def _foreground_snapshot() -> dict:
+    """Window identity of the current foreground, for expect/dexter evidence."""
+    wid, title = _foreground_info()
+    return {
+        "hwnd": wid,
+        "title": title,
+        "class": window_class(wid) if wid else "",
+        "pid": window_pid(wid) if wid else 0,
+    }
+
+
+# ------------------------------------------------------------- evidence bundle
+
+# One failed assertion writes a PNG plus a UIA JSON; cap the directory so a
+# long unattended run cannot fill the disk. Oldest evidence SETS go first,
+# never a lone file from a pair. A malformed override must not stop the server
+# from starting, so fall back to the default instead of raising at import.
+def _env_int(name: str, default: int, minimum: int) -> int:
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    try:
+        return max(minimum, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return default
+
+
+EVIDENCE_KEEP = _env_int("WINCONTROL_EVIDENCE_KEEP", 200, 10)
+
+
+def _evidence_stamp(kind: str) -> str:
+    """Shared base path for one evidence set (single timestamp, no suffix)."""
+    os.makedirs(EVIDENCE_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    return os.path.join(EVIDENCE_DIR, f"{stamp}_{kind}")
+
+
+def _evidence_base(path: str) -> str:
+    """Strip the suffix so a set's PNG and JSON group together.
+
+    Only the JSON loses a trailing ``_uia``: doing it on both would also strip
+    a kind that happens to be named ``uia`` (``<stamp>_uia.png``).
+    """
+    base, ext = os.path.splitext(path)
+    if ext.lower() == ".json" and base.endswith("_uia"):
+        base = base[: -len("_uia")]
+    return base
+
+
+def _prune_evidence(keep: int | None = None) -> None:
+    """Keep the newest ``keep`` evidence SETS; delete older sets as a unit."""
+    keep = EVIDENCE_KEEP if keep is None else keep
+    try:
+        groups: dict[str, list[os.DirEntry]] = {}
+        for entry in os.scandir(EVIDENCE_DIR):
+            if entry.is_file():
+                groups.setdefault(_evidence_base(entry.path), []).append(entry)
+        if len(groups) <= keep:
+            return
+        def newest(name: str) -> tuple[float, str]:
+            mtimes = []
+            for entry in groups[name]:
+                try:
+                    mtimes.append(entry.stat().st_mtime)
+                except OSError:
+                    pass
+            return (max(mtimes) if mtimes else 0.0, name)
+
+        # Name is the timestamp, so it breaks ties when mtime granularity is
+        # too coarse (FAT/exFAT and some network shares) to order two sets.
+        ordered = sorted(groups, key=newest, reverse=True)
+        for name in ordered[keep:]:
+            for entry in groups[name]:
+                try:
+                    os.remove(entry.path)
+                except OSError:
+                    pass
+    except OSError:
+        pass
+
+
+def _save_png(img, base: str) -> str:
+    path = base + ".png"
+    img.save(path)
+    _prune_evidence()
+    return path
+
+
+def _save_json(payload: dict, base: str) -> str:
+    path = base + ".json"
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    _prune_evidence()
+    return path
+
+
+def _evidence_image(wid: int | None = None, bbox=None):
+    """Screenshot for a failed assertion; window capture first, screen fallback."""
+    if wid is not None:
+        img = _print_window(wid)
+        if img is not None:
+            return img
+        left, top, right, bottom = extended_frame_rect(wid)
+        vx, vy, vw, vh = virtual_screen()
+        bbox = (max(vx, left), max(vy, top), min(vx + vw, right), min(vy + vh, bottom))
+    return ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab(all_screens=True)
+
+
+def _collect_evidence(
+    kind: str,
+    wid: int | None = None,
+    bbox=None,
+    image=None,
+) -> dict:
+    """Best-effort screenshot + UIA snapshot for a failed expect.
+
+    Never raises: a failure to capture must not hide the assertion result.
+    Both files share one timestamp so they belong to the same failure.
+    """
+    base = _evidence_stamp(kind)
+    evidence: dict = {}
+    try:
+        img = image if image is not None else _evidence_image(wid=wid, bbox=bbox)
+        if img is not None:
+            evidence["screenshot"] = _save_png(img, base)
+    except Exception as exc:
+        evidence["screenshot_error"] = f"{type(exc).__name__}: {exc}"
+    if wid is not None:
+        try:
+            tree = uia_mod.tree(wid, depth=3, text_only=True, max_nodes=400)
+            evidence["uia"] = _save_json(tree, base + "_uia")
+        except Exception as exc:
+            evidence["uia_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        evidence["foreground"] = _foreground_snapshot()
+    except Exception as exc:
+        evidence["foreground_error"] = f"{type(exc).__name__}: {exc}"
+    return evidence
 
 
 def _ensure_injectable(wid: int | None, context: str = "target window") -> None:
@@ -420,10 +580,13 @@ server = MCPServer(
         "machine and the target window must stay in the background, drive it with "
         "ui(action='invoke'/'select'/'expand'/'collapse'/'set_value'): UIA patterns "
         "need no focus, while clicks and dexter_act do. screenshot inspects "
-        "before/after. window, keys, type_text, clipboard, wait and background cover "
-        "targeted actions; window(action='tabs') lists Chromium tabs. Coordinates are "
-        "virtual-desktop physical pixels. Elevated windows reject input unless this "
-        "server is elevated; system_info reports that. Mutating actions go to actions.log."
+        "before/after; expect(kind='window'|'element'|'region'|'process') is the "
+        "read-only assertion for 'did the action actually take effect', and returns "
+        "a screenshot/UIA evidence bundle on failure. window, keys, type_text, "
+        "clipboard, wait and background cover targeted actions; window(action='tabs') "
+        "lists Chromium tabs. Coordinates are virtual-desktop physical pixels. "
+        "Elevated windows reject input unless this server is elevated; system_info "
+        "reports that. Mutating actions go to actions.log."
     ),
 )
 
@@ -2260,6 +2423,582 @@ def wait(
     raise ValueError("action must be open, closed or title")
 
 
+# ---------------------------------------------------------------- assertions
+
+_EXPECT_KINDS = ("window", "element", "region", "process")
+_EXPECT_WINDOW_STATES = {"visible", "exists", "normal", "maximized", "minimized"}
+# One policy for every probe that cannot decide: retry a few times (a lookup
+# can fail transiently) and then say so. Spinning for the caller's whole
+# timeout would both hide the infrastructure error and waste the window.
+_PROBE_ATTEMPTS = 3
+
+
+def _poll_sleep(interval: float, deadline: float) -> None:
+    """Sleep between polls without overshooting the caller's timeout.
+
+    A plain sleep(interval) lets timeout=0.1 with interval=1.0 run for a full
+    second, so the reported elapsed_s no longer matches the requested bound.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(interval, remaining))
+
+
+def _window_actual(hwnd: int | None, title: str) -> dict:
+    """Current window row for an expect probe; found=False instead of raising.
+
+    ``decidable`` separates "the window is not there" (decidable=False found,
+    no error) from "the query itself failed" (decidable=False + error). The
+    second case must never satisfy ``exists=False``.
+    """
+    if hwnd is not None:
+        try:
+            if not user32.IsWindow(int(hwnd)):
+                return {"found": False, "decidable": True, "hwnd": int(hwnd)}
+            wid = int(hwnd)
+        except Exception as exc:
+            return {
+                "found": False,
+                "decidable": False,
+                "hwnd": hwnd,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+    else:
+        needle = (title or "").strip()
+        if not needle:
+            return {"found": False, "decidable": False, "error": "pass hwnd or title"}
+        try:
+            wid = find_window(needle)
+        except Exception as exc:
+            return {
+                "found": False,
+                "decidable": False,
+                "title": needle,
+                "error": f"{type(exc).__name__}: {exc}",
+            }
+        if wid is None:
+            return {"found": False, "decidable": True, "title": needle}
+    try:
+        return {
+            "found": True,
+            "decidable": True,
+            "hwnd": wid,
+            "title": window_title(wid),
+            "state": window_state(wid),
+            "class": window_class(wid),
+            "pid": window_pid(wid),
+            "rect": list(window_rect(wid)),
+        }
+    except Exception as exc:
+        return {
+            "found": False,
+            "decidable": False,
+            "hwnd": wid,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+
+
+def _window_ok(actual: dict, exists: bool, state: str, title_contains: str) -> bool:
+    # "Could not look" is not "not there": never let a failed query satisfy
+    # exists=False, or the assertion would pass precisely when it is blind.
+    if actual.get("decidable") is False:
+        return False
+    if bool(actual.get("found")) != bool(exists):
+        return False
+    if not exists:
+        return True
+    current = str(actual.get("state") or "")
+    if state == "visible" and current in ("minimized", "hidden", "cloaked"):
+        return False
+    if state not in ("visible", "exists") and current != state:
+        return False
+    needle = (title_contains or "").strip().lower()
+    if needle and needle not in str(actual.get("title") or "").lower():
+        return False
+    return True
+
+
+def _expect_window(
+    hwnd: int | None,
+    title: str,
+    exists: bool,
+    state: str,
+    title_contains: str,
+    timeout: float,
+    interval: float,
+) -> tuple[bool, dict]:
+    """Poll the FULL predicate, not just "the window exists".
+
+    Stopping at first appearance would judge ``state``/``title_contains``
+    against a window that has not finished opening, which is exactly the
+    false negative a post-action assertion must not produce.
+    """
+    deadline = time.monotonic() + max(0.0, timeout)
+    blind = 0
+    while True:
+        actual = _window_actual(hwnd, title)
+        ok = _window_ok(actual, exists, state, title_contains)
+        if actual.get("decidable") is False:
+            blind += 1
+            if blind >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
+                return False, actual
+            _poll_sleep(interval, deadline)
+            continue
+        blind = 0
+        if ok or time.monotonic() >= deadline:
+            return ok, actual
+        _poll_sleep(interval, deadline)
+
+
+def _probe_window(hwnd: int | None, title: str, explain: bool = False) -> dict:
+    """Resolve a window for element assertions without raising.
+
+    ``present``: True (with hwnd/title), False (window is gone), None (the
+    lookup itself failed). Callers must not treat None as "gone".
+    """
+    try:
+        wid, wtitle = _resolve_window(hwnd, title, explain=explain)
+        return {"present": True, "hwnd": int(wid), "title": wtitle}
+    except ValueError as exc:
+        if getattr(exc, "absent", False):
+            return {"present": False, "reason": str(exc)}
+        return {"present": None, "error": f"{type(exc).__name__}: {exc}"}
+    except Exception as exc:
+        return {"present": None, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _expect_element(
+    hwnd: int | None,
+    title: str,
+    name: str,
+    role: str | None,
+    exists: bool,
+    value: str | None,
+    value_contains: str | None,
+    timeout: float,
+    interval: float,
+    max_depth: int,
+) -> tuple[bool, dict, int | None]:
+    """Assert on a UIA element; the window itself is re-resolved every poll.
+
+    A dialog that has not been created yet is an absent window, not an
+    immediate failure: with timeout>0 the loop keeps looking, so
+    "click OK on the dialog that is about to open" works.
+    """
+    if not name.strip():
+        raise ValueError("expect(element) needs name")
+    # One scan per poll: element identity and value come from the same control,
+    # so a rename landing between two scans cannot pair old name with new value.
+    want_value = value is not None or value_contains is not None
+    deadline = time.monotonic() + max(0.0, timeout)
+    wid: int | None = None
+    blind = 0
+    while True:
+        probe = _probe_window(hwnd, title)
+        if probe["present"] is None:
+            # Probe failed: retry a bounded number of times, then report
+            # "undecidable" - same policy as window/process, never a guess.
+            blind += 1
+            if blind >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
+                actual = {
+                    "found": None,
+                    "decidable": False,
+                    "hwnd": probe.get("hwnd"),
+                    "error": probe.get("error"),
+                    "candidates": [],
+                }
+                return False, actual, None
+            _poll_sleep(interval, deadline)
+            continue
+        blind = 0
+        if probe["present"] is False:
+            # Window absent => element absent (decidable).
+            if False == bool(exists):
+                actual = {
+                    "found": False,
+                    "decidable": True,
+                    "hwnd": hwnd,
+                    "window": "",
+                    "candidates": [],
+                    "note": "target window not found",
+                }
+                return True, actual, None
+            if time.monotonic() >= deadline:
+                # Pay for the closest-match hint only on the probe that gives up.
+                final = _probe_window(hwnd, title, explain=True)
+                actual = {
+                    "found": False,
+                    "decidable": True,
+                    "hwnd": hwnd,
+                    "window": "",
+                    "candidates": [],
+                    "note": final.get("reason") or probe.get("reason")
+                    or "target window not found",
+                }
+                return False, actual, None
+            _poll_sleep(interval, deadline)
+            continue
+        wid, wtitle = int(probe["hwnd"]), probe["title"]
+        try:
+            read = uia_mod.read_element(
+                wid,
+                name,
+                role=role,
+                max_depth=max_depth,
+                want_value=want_value,
+            )
+        except Exception as exc:
+            # UIA failure is "could not look", not "the element is gone".
+            actual = {
+                "found": None,
+                "decidable": False,
+                "hwnd": wid,
+                "window": wtitle,
+                "error": f"{type(exc).__name__}: {exc}",
+                "candidates": [],
+            }
+            return False, actual, wid
+        actual = {
+            "found": bool(read["found"]),
+            "decidable": True,
+            "hwnd": wid,
+            "window": wtitle,
+            "candidates": read.get("candidates", [])[:3],
+        }
+        ok = actual["found"] == bool(exists)
+        if read["found"]:
+            actual["element"] = read["element"]
+            if want_value:
+                actual["value"] = read.get("value")
+                if read.get("value_error"):
+                    actual["value_error"] = read["value_error"]
+                if value is not None:
+                    ok = ok and read.get("value") == value
+                if value_contains is not None:
+                    ok = ok and value_contains in (read.get("value") or "")
+        if ok and not exists:
+            # exists=False is satisfied by absence; no value criteria to wait for.
+            return True, actual, wid
+        if ok or time.monotonic() >= deadline:
+            return ok, actual, wid
+        _poll_sleep(interval, deadline)
+
+
+def _expect_region(
+    x: int | None,
+    y: int | None,
+    width: int | None,
+    height: int | None,
+    baseline: str,
+    fingerprint: str,
+    changed: bool | None,
+    threshold: int,
+):
+    if None in (x, y, width, height):
+        raise ValueError("expect(region) needs x/y/width/height")
+    if int(width) <= 0 or int(height) <= 0:
+        raise ValueError(
+            f"expect(region): width/height must be > 0, got {int(width)}x{int(height)}"
+        )
+    if changed is not None and not baseline:
+        raise ValueError("changed requires baseline")
+    if not baseline and not fingerprint:
+        raise ValueError("expect(region) needs baseline or fingerprint as the criterion")
+    if baseline and fingerprint:
+        # An exact fingerprint plus a change check can never both hold: the
+        # baseline comparison would have to differ and match at the same time.
+        raise ValueError(
+            "expect(region): pass either fingerprint (exact pixels) or baseline (diff), not both"
+        )
+    bbox = (int(x), int(y), int(x) + int(width), int(y) + int(height))
+    vx, vy, vw, vh = virtual_screen()
+    if (
+        bbox[0] < vx
+        or bbox[1] < vy
+        or bbox[2] > vx + vw
+        or bbox[3] > vy + vh
+    ):
+        raise ValueError(
+            f"expect(region): bbox {list(bbox)} is outside the virtual desktop "
+            f"({vx}, {vy}, {vw}x{vh})"
+        )
+    img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    actual = {
+        "bbox": list(bbox),
+        "size": list(img.size),
+        "fingerprint": vision_mod.fingerprint(img),
+    }
+    ok = True
+    if fingerprint:
+        ok = actual["fingerprint"] == fingerprint
+    if baseline:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        current = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        try:
+            diff = vision_mod.diff(baseline, current, threshold=threshold)
+        except (ValueError, OSError) as exc:
+            # An unusable baseline is a bad input, not evidence about the
+            # screen: returning ok=false would read as "the region changed".
+            raise ValueError(
+                f"expect(region): baseline is unusable ({type(exc).__name__}: {exc})"
+            ) from exc
+        actual.update(
+            {
+                "changed_ratio": diff["changed_ratio"],
+                "changed_pixels": diff["changed_pixels"],
+                "diff_bbox": diff["bbox"],
+                "mean_abs_diff": diff["mean_abs_diff"],
+            }
+        )
+        if changed is not None:
+            ok = ok and (bool(diff["changed_pixels"] > 0) == bool(changed))
+    return ok, actual, img
+
+
+def _list_processes() -> tuple[list[dict], str | None]:
+    """Image name + pid for every process, or ([], error) when enumeration fails.
+
+    Returning an empty list for a failed ``tasklist`` would make "could not
+    look" indistinguishable from "process is gone", which is the one mistake
+    an unattended assertion must not make.
+    """
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="mbcs",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return [], f"{type(exc).__name__}: {exc}"
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-200:]
+        return [], f"tasklist exited {proc.returncode}: {tail}"
+    rows: list[dict] = []
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        parts = [part.strip('"') for part in line.split('","')]
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        rows.append({"pid": pid, "name": parts[0]})
+    if not rows:
+        return [], "tasklist returned no rows"
+    return rows, None
+
+
+def _process_actual(pid: int | None, process: str) -> tuple[bool | None, dict]:
+    """Probe one process predicate: True/False found, None when undecidable."""
+    name = (process or "").strip().lower()
+    rows, error = _list_processes()
+    if error:
+        actual = {
+            "found": None,
+            "running": None,
+            "decidable": False,
+            "enumeration_error": error,
+            "matches": [],
+        }
+        if pid is not None:
+            actual["pid"] = int(pid)
+        if process:
+            actual["process"] = process
+        return None, actual
+    if pid is not None:
+        matches = [row for row in rows if row["pid"] == int(pid)]
+    else:
+        needle = name if name.endswith(".exe") else name + ".exe"
+        matches = [row for row in rows if row["name"].lower() == needle]
+    found = bool(matches)
+    actual = {"found": found, "running": found, "decidable": True, "matches": matches[:5]}
+    if pid is not None:
+        actual["pid"] = int(pid)
+    if process:
+        actual["process"] = process
+    return found, actual
+
+
+def _expect_process(
+    pid: int | None,
+    process: str,
+    running: bool,
+    timeout: float,
+    interval: float,
+) -> tuple[bool, dict]:
+    name = (process or "").strip().lower()
+    if pid is None and not name:
+        raise ValueError("expect(process) needs pid or process")
+    deadline = time.monotonic() + max(0.0, timeout)
+    attempts = 0
+    while True:
+        found, actual = _process_actual(pid, process)
+        attempts += 1
+        if found is None:
+            # Enumeration unavailable: report "undecidable", never a guess.
+            # Retry a few times (tasklist can fail transiently) but do not
+            # burn a long timeout spawning a process every interval.
+            if attempts >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
+                return False, actual
+            _poll_sleep(interval, deadline)
+            continue
+        ok = found == bool(running)
+        if ok or time.monotonic() >= deadline:
+            return ok, actual
+        _poll_sleep(interval, deadline)
+
+
+@server.tool()
+@safe
+def expect(
+    kind: str,
+    hwnd: int | None = None,
+    title: str = "",
+    exists: bool = True,
+    state: str = "visible",
+    title_contains: str = "",
+    name: str = "",
+    role: str | None = None,
+    value: str | None = None,
+    value_contains: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    baseline: str = "",
+    fingerprint: str = "",
+    changed: bool | None = None,
+    threshold: int = 16,
+    pid: int | None = None,
+    process: str = "",
+    running: bool = True,
+    timeout: float = 0.0,
+    interval: float = 0.1,
+    max_depth: int = 8,
+    evidence: bool = True,
+    raise_on_fail: bool = False,
+) -> str:
+    """Assert that the UI is in the expected state (read-only).
+
+    kind="window": hwnd or title; checks exists/state/title_contains.
+    kind="element": hwnd/title + name/role; checks exists, and with
+      value/value_contains reads ValuePattern.Value.
+    kind="region": x/y/width/height + fingerprint and/or baseline; changed=True
+      means the region differs from baseline, changed=False means it matches.
+    kind="process": pid or process image name; checks running.
+
+    Returns {ok, kind, expected, actual, elapsed_s}; on failure it also writes
+    a screenshot + UIA snapshot under var/evidence/ and adds their paths.
+    raise_on_fail=True turns a failed assertion into a ToolError instead.
+
+    timeout>0 polls until the whole predicate holds (window state/title,
+    element value, process running), not just until the window appears. For
+    kind="element" the target window is resolved on every poll, so a dialog
+    that has not opened yet is waited for rather than reported as absent.
+    When the probe itself fails (window lookup throws, UIA read throws,
+    tasklist unreadable) the result is ok=false with actual.decidable=false -
+    "could not look" is never reported as "is not there". Those probes retry
+    a few times (interval-spaced, max 3) and then return, so a broken probe
+    does not burn the whole timeout.
+    Invalid arguments (geometry outside the desktop, missing criterion, both
+    hwnd and title, neither hwnd nor title for window/element, unreadable
+    baseline) raise a ToolError on purpose: ok=false must only ever mean
+    "the UI is not in the expected state" or "the probe could not decide".
+    """
+    kind = (kind or "").strip().lower()
+    if kind not in _EXPECT_KINDS:
+        raise ValueError(f"kind must be one of {list(_EXPECT_KINDS)}, got {kind!r}")
+    if hwnd is not None and (title or "").strip():
+        raise ValueError("pass either hwnd or title, not both")
+    if kind in ("window", "element") and hwnd is None and not (title or "").strip():
+        # Missing target is a caller mistake, not an undecidable probe.
+        raise ValueError(f"expect({kind}) needs hwnd or title")
+    if kind == "window":
+        state = (state or "visible").strip().lower()
+        if state not in _EXPECT_WINDOW_STATES:
+            raise ValueError(f"state must be one of {sorted(_EXPECT_WINDOW_STATES)}")
+    timeout = max(0.0, min(float(timeout), 120.0))
+    interval = max(0.02, min(float(interval), 1.0))
+    threshold = max(0, min(int(threshold), 254))
+    max_depth = max(0, min(int(max_depth), 12))
+    started = time.monotonic()
+    wid: int | None = None
+    bbox = None
+    image = None
+    if kind == "window":
+        ok, actual = _expect_window(
+            hwnd, title, exists, state, title_contains, timeout, interval
+        )
+        if actual.get("found"):
+            wid = int(actual["hwnd"])
+            bbox = tuple(actual["rect"]) if actual.get("rect") else None
+        expected = {
+            "exists": exists,
+            "state": state,
+            "title_contains": title_contains or None,
+        }
+    elif kind == "element":
+        ok, actual, wid = _expect_element(
+            hwnd, title, name, role, exists, value, value_contains,
+            timeout, interval, max_depth,
+        )
+        expected = {
+            "exists": exists,
+            "name": name,
+            "role": role,
+            "value": value,
+            "value_contains": value_contains,
+        }
+    elif kind == "region":
+        ok, actual, image = _expect_region(
+            x, y, width, height, baseline, fingerprint, changed, threshold
+        )
+        bbox = tuple(actual["bbox"])
+        expected = {
+            "bbox": list(bbox),
+            "fingerprint": fingerprint or None,
+            "changed": changed,
+            "threshold": threshold,
+        }
+    else:
+        ok, actual = _expect_process(pid, process, running, timeout, interval)
+        expected = {"pid": pid, "process": process or None, "running": running}
+    payload = {
+        "ok": bool(ok),
+        "kind": kind,
+        "decidable": bool(actual.get("decidable", True)),
+        "expected": expected,
+        "actual": actual,
+        "elapsed_s": round(time.monotonic() - started, 3),
+    }
+    if not ok and evidence and not _dry_run_enabled():
+        payload["evidence"] = _collect_evidence(kind, wid=wid, bbox=bbox, image=image)
+    audit_expected = dict(expected)
+    if audit_expected.get("value") is not None:
+        audit_expected.pop("value")
+        audit_expected.update(_text_payload(value))
+    if audit_expected.get("value_contains"):
+        audit_expected.pop("value_contains")
+        audit_expected.update(_text_payload(value_contains))
+    _audit(
+        "expect",
+        {"kind": kind, "ok": bool(ok), "expected": audit_expected,
+         "actual_keys": sorted(actual.keys()), "evidence": bool(payload.get("evidence"))},
+    )
+    text = json.dumps(payload, ensure_ascii=False)
+    if not ok and raise_on_fail:
+        raise ToolError(text)
+    return text
+
+
 @server.tool()
 @safe
 def dexter_act(
@@ -2427,6 +3166,7 @@ def dexter_act(
     if not move_cursor:
         argv.append("--hold-cursor")
     start_cursor = input_cursor_pos()
+    title_before = window_title(target_hwnd) if target_hwnd is not None else None
     result = None
     try:
         # The driver's warmup waits up to 180s on the websocket; leave room for
@@ -2456,6 +3196,41 @@ def dexter_act(
             payload["window_scale"] = dpi_scale(target_hwnd)
             payload["anchor"] = "center" if use_center else "topleft"
         payload["dry_run"] = bool(dry_run)
+        payload["title_before"] = title_before
+        payload["title_after"] = (
+            window_title(target_hwnd)
+            if target_hwnd is not None and user32.IsWindow(target_hwnd)
+            else None
+        )
+        try:
+            payload["foreground_after"] = _foreground_snapshot()
+        except Exception as exc:
+            payload["foreground_after"] = {"error": f"{type(exc).__name__}: {exc}"}
+        payload["cursor_after"] = list(input_cursor_pos())
+        last_gesture = None
+        for item in reversed(result.get("executed") or []):
+            if item.get("gesture") in ("left_click", "right_click", "scroll"):
+                last_gesture = item
+                break
+        if last_gesture is None:
+            # No click/scroll happened (move-only, aborted): nothing to inspect.
+            payload["element_after"] = None
+            payload["element_after_status"] = "no_gesture"
+        else:
+            try:
+                element = uia_mod.element_from_point(
+                    int(last_gesture["x"]), int(last_gesture["y"])
+                )
+            except Exception as exc:
+                payload["element_after"] = None
+                payload["element_after_status"] = "uia_unavailable"
+                payload["element_after_error"] = f"{type(exc).__name__}: {exc}"
+            else:
+                payload["element_after"] = element
+                payload["element_after_status"] = (
+                    "found" if element else "no_element_at_point"
+                )
+        after_element = payload.get("element_after")
         _audit(
             "dexter_act",
             {
@@ -2467,6 +3242,11 @@ def dexter_act(
                 "finished": result.get("finished"),
                 "aborted": result.get("aborted"),
                 "dry_run": dry_run,
+                "title_after": payload.get("title_after"),
+                "element_after": (
+                    after_element.get("name") if isinstance(after_element, dict) else None
+                ),
+                "element_after_status": payload.get("element_after_status"),
             },
         )
         return json.dumps(payload, ensure_ascii=False)

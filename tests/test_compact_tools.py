@@ -13,7 +13,7 @@ def test_public_tool_surface_is_compact():
     names = [t.name for t in server.server._tool_manager.list_tools()]
     assert names == [
         "screenshot", "image_diff", "type_text", "system_info", "background",
-        "mouse", "keys", "clipboard", "ui", "window", "wait", "dexter_act",
+        "mouse", "keys", "clipboard", "ui", "window", "wait", "expect", "dexter_act",
     ]
 
 
