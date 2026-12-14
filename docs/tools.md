@@ -107,7 +107,7 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 只读断言：不聚焦、不点击、不输入。返回一个 JSON：
 
 ```json
-{"ok": false, "kind": "element", "expected": {"name": "New folder", "exists": true},
+{"ok": false, "kind": "element", "decidable": true, "expected": {"name": "New folder", "exists": true},
  "actual": {"found": false, "candidates": [{"name": "Old folder", "role": "ListItem"}]},
  "elapsed_s": 0.12,
  "evidence": {"screenshot": "var/evidence/20261214_103000_123_element.png",
@@ -123,11 +123,12 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 | `process` | `pid` 或 `process` | 按 `tasklist` 的 image name 判断 `running`；`process="explorer"` 自动补 `.exe` |
 
 - `timeout>0` 时 `window` / `element` / `process` 轮询到**完整谓词**成立或超时，而不是"窗口一出现就返回"：`state`/`title_contains`/`value`/`running` 每轮重新判定。`region` 不轮询。`window` 的 `exists=False` 会等窗口消失，`element` 的 `exists=False` 会等控件消失。
-- `process` 枚举失败（`tasklist` 缺失/超时/非零退出）时 `actual.decidable=false`、`actual.found=null`、`actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"进程已退出"**，不要按退出处理。
-- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 个文件（`WINCONTROL_EVIDENCE_KEEP` 可调），超出按 mtime + 文件名淘汰最旧。
+- `element` **每轮重新解析目标窗口**，所以对话框还没弹出时会一直等到它出现（`timeout` 生效），不会一上来就判失败；窗口确实不存在时按"控件不存在"处理（`exists=False` 立刻成立）。`title` 要能唯一匹配，匹配不到时 `actual.note` 说明是目标窗口未找到。
+- 探针本身失败（窗口枚举/UIA 抛错、`tasklist` 不可读）时结果顶层 `decidable=false`，`actual.error` / `actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"不存在"**，`exists=False` / `running=False` 一律不成立，不要按"已关闭/已退出"处理。`process` 的不可判定会重试 3 次再返回，不会把整个 timeout 耗在拉起 `tasklist` 上。
+- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 **组**证据（`WINCONTROL_EVIDENCE_KEEP` 可调，坏值回落默认），超出按 mtime + 文件名淘汰最旧的整组，PNG 与它的 `_uia.json` 不会被拆散。
 - `WINCONTROL_DRY_RUN=1` 下不写证据（整条路径只读）。
 - `raise_on_fail=True` 把失败变成 `ToolError`，内容仍是上面的 JSON；默认返回 `ok=false`，让 agent 自己分支或重试。
-- **参数错误与断言失败严格分开**：`ok=false` 只表示"UI 不在期望状态"。`width/height ≤ 0`、bbox 超出虚拟桌面、`region` 既无 `fingerprint` 也无 `baseline`、`hwnd` 与 `title` 同时传 → 直接 `ToolError`，不会被伪装成一个断言失败。
+- **参数错误与断言失败严格分开**：`ok=false` 只表示"UI 不在期望状态"或"探针无法判定"。`width/height ≤ 0`、bbox 超出虚拟桌面、`region` 既无 `fingerprint` 也无 `baseline`、`fingerprint` 与 `baseline` 同时给（精确比对与变化比对不可能同时成立）、`hwnd` 与 `title` 同时传 → 直接 `ToolError`，不会被伪装成一个断言失败。
 
 ## UI Automation
 

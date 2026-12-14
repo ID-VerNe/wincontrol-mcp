@@ -488,3 +488,234 @@ def test_evidence_prune_keeps_newest(monkeypatch, tmp_path):
         os.utime(path, (1_000_000 + index, 1_000_000 + index))
     server._prune_evidence(keep=2)
     assert sorted(p.name for p in directory.iterdir()) == ["4.png", "5.png"]
+
+
+def test_evidence_prune_deletes_a_set_as_a_whole(monkeypatch, tmp_path):
+    # A PNG whose UIA JSON was pruned separately would leave a dead path in
+    # the tool result, so sets must go together.
+    directory = tmp_path / "evidence"
+    directory.mkdir()
+    monkeypatch.setattr(server, "EVIDENCE_DIR", str(directory))
+    for index in range(3):
+        base = directory / f"20261214_14050{index}_100_window"
+        png = base.with_suffix(".png")
+        uia = directory / f"{base.name}_uia.json"
+        png.write_bytes(b"x")
+        uia.write_text("{}", encoding="utf-8")
+        for path in (png, uia):
+            os.utime(path, (1_000_000 + index, 1_000_000 + index))
+    server._prune_evidence(keep=1)
+    assert sorted(p.name for p in directory.iterdir()) == [
+        "20261214_140502_100_window.png",
+        "20261214_140502_100_window_uia.json",
+    ]
+
+
+def test_evidence_keep_env_is_parsed_leniently(monkeypatch):
+    # A malformed override must not take the whole server down at import.
+    monkeypatch.setenv("WINCONTROL_EVIDENCE_KEEP", "not-a-number")
+    assert server._env_int("WINCONTROL_EVIDENCE_KEEP", 200, 10) == 200
+    monkeypatch.setenv("WINCONTROL_EVIDENCE_KEEP", "3")
+    assert server._env_int("WINCONTROL_EVIDENCE_KEEP", 200, 10) == 10
+    monkeypatch.setenv("WINCONTROL_EVIDENCE_KEEP", " 42 ")
+    assert server._env_int("WINCONTROL_EVIDENCE_KEEP", 200, 10) == 42
+
+
+def test_expect_region_rejects_fingerprint_with_baseline(tmp_path):
+    baseline = tmp_path / "baseline.png"
+    Image.new("RGB", (10, 8), "red").save(baseline)
+    with pytest.raises(ToolError, match="either fingerprint"):
+        server.expect(
+            "region",
+            x=0,
+            y=0,
+            width=10,
+            height=8,
+            baseline=str(baseline),
+            fingerprint="deadbeef",
+        )
+
+
+def test_expect_element_waits_for_window_to_appear(monkeypatch):
+    # The dialog has not been created yet: an absent window must be waited for,
+    # not turned into an immediate ok=false (the whole point of "click OK on
+    # the dialog that is about to open").
+    calls = {"n": 0}
+
+    def fake_resolve(hwnd, title):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            err = ValueError(f"no visible window matching {title!r}")
+            err.absent = True
+            raise err
+        return 42, "Dialog"
+
+    monkeypatch.setattr(server, "_resolve_window", fake_resolve)
+    monkeypatch.setattr(server.uia_mod, "read_element", lambda *a, **k: _found(""))
+    payload = _payload(
+        server.expect(
+            "element",
+            title="Dialog",
+            name="OK",
+            timeout=0.5,
+            interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is True
+    assert calls["n"] >= 3
+
+
+def test_expect_element_absent_window_still_honors_timeout(monkeypatch):
+    err = ValueError("no visible window matching 'Dialog'")
+    err.absent = True
+    monkeypatch.setattr(
+        server, "_resolve_window", lambda hwnd, title: (_ for _ in ()).throw(err)
+    )
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.4, interval=0.02, evidence=False
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["actual"]["decidable"] is True
+    assert payload["elapsed_s"] >= 0.35
+
+
+def test_expect_element_absent_window_satisfies_exists_false(monkeypatch):
+    err = ValueError("no visible window matching 'Dialog'")
+    err.absent = True
+    monkeypatch.setattr(
+        server, "_resolve_window", lambda hwnd, title: (_ for _ in ()).throw(err)
+    )
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", exists=False, timeout=5, evidence=False
+        )
+    )
+    assert payload["ok"] is True
+    assert payload["actual"]["decidable"] is True
+    assert payload["elapsed_s"] < 1
+
+
+def test_expect_element_lookup_failure_is_undecidable(monkeypatch):
+    # A failing lookup is not evidence of absence: exists=False must not pass.
+    monkeypatch.setattr(
+        server,
+        "_resolve_window",
+        lambda hwnd, title: (_ for _ in ()).throw(RuntimeError("com broke")),
+    )
+    payload = _payload(
+        server.expect("element", title="Dialog", name="OK", exists=False, evidence=False)
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert "com broke" in payload["actual"]["error"]
+
+
+def test_expect_element_uia_failure_is_undecidable(monkeypatch):
+    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (42, "Downloads"))
+    monkeypatch.setattr(
+        server.uia_mod,
+        "read_element",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("uia died")),
+    )
+    payload = _payload(
+        server.expect("element", hwnd=42, name="OK", exists=False, evidence=False)
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert "uia died" in payload["actual"]["error"]
+
+
+def test_expect_window_lookup_error_is_undecidable(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "find_window",
+        lambda title: (_ for _ in ()).throw(RuntimeError("enum failed")),
+    )
+    payload = _payload(server.expect("window", title="Nope", exists=False, evidence=False))
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert "enum failed" in payload["actual"]["error"]
+
+
+def test_expect_window_state_error_is_undecidable(monkeypatch):
+    monkeypatch.setattr(
+        server,
+        "window_state",
+        lambda wid: (_ for _ in ()).throw(RuntimeError("no state")),
+    )
+    payload = _payload(server.expect("window", title="Downloads", evidence=False))
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+
+
+def test_expect_process_enumeration_retries_then_gives_up(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_list():
+        calls["n"] += 1
+        return [], "tasklist exited 1"
+
+    monkeypatch.setattr(server, "_list_processes", fake_list)
+    payload = _payload(
+        server.expect(
+            "process", process="explorer", timeout=30, interval=0.02, evidence=False
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["actual"]["decidable"] is False
+    # Bounded retries: a broken enumeration must not spawn tasklist for 30s.
+    assert calls["n"] == server._PROCESS_ENUM_ATTEMPTS
+    assert payload["elapsed_s"] < 1
+
+
+def _fake_run(returncode=0, stdout="", stderr=""):
+    from types import SimpleNamespace
+
+    return lambda *a, **k: SimpleNamespace(
+        returncode=returncode, stdout=stdout, stderr=stderr
+    )
+
+
+def test_list_processes_reports_nonzero_exit(monkeypatch):
+    monkeypatch.setattr(
+        server.subprocess, "run", _fake_run(1, "", "access denied")
+    )
+    rows, error = server._list_processes()
+    assert rows == []
+    assert "exited 1" in error and "access denied" in error
+
+
+def test_list_processes_reports_empty_output(monkeypatch):
+    monkeypatch.setattr(server.subprocess, "run", _fake_run(0, "\r\n", ""))
+    rows, error = server._list_processes()
+    assert rows == []
+    assert "no rows" in error
+
+
+def test_list_processes_reports_timeout(monkeypatch):
+    import subprocess
+
+    def boom(*a, **k):
+        raise subprocess.TimeoutExpired("tasklist", 10)
+
+    monkeypatch.setattr(server.subprocess, "run", boom)
+    rows, error = server._list_processes()
+    assert rows == []
+    assert "TimeoutExpired" in error
+
+
+def test_list_processes_parses_csv_rows(monkeypatch):
+    stdout = (
+        '"explorer.exe","1234","Running","Console","1","40,000 K"\r\n'
+        '"notepad.exe","567","Running","Console","1","2,000 K"\r\n'
+    )
+    monkeypatch.setattr(server.subprocess, "run", _fake_run(0, stdout, ""))
+    rows, error = server._list_processes()
+    assert error is None
+    assert rows == [
+        {"pid": 1234, "name": "explorer.exe"},
+        {"pid": 567, "name": "notepad.exe"},
+    ]
