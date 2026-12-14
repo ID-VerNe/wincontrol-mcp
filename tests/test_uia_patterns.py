@@ -366,3 +366,21 @@ def test_find_reports_the_depth_it_searched(install):
     hit = uia.find(1, "Subtotal")
     assert hit["found"] is True
     assert hit["max_depth"] == uia.DEFAULT_MAX_DEPTH
+
+
+def test_find_misses_the_deep_item_at_the_old_depth(install):
+    """Counter-proof for find, mirroring the act test above."""
+    install(_nested(11, FakeControl("125% (推荐)", role="ListItemControl")))
+    assert uia.find(1, "125%", role="ListItem")["found"] is True
+    shallow = uia.find(1, "125%", role="ListItem", max_depth=8)
+    assert shallow["found"] is False
+    assert "searched to depth 8" in shallow["error"]
+
+
+def test_miss_hint_blames_the_budget_when_the_scan_was_cut_short():
+    """A truncated scan never reached max_depth, so "raise max_depth" is wrong."""
+    hint = uia.miss_hint(12, {"scanned": 2000, "truncated": True, "depth_reached": 10})
+    assert "stopped early" in hint
+    assert "reached depth 10" in hint
+    assert "raise max_depth" not in hint
+    assert "timeout" in hint and "max_nodes" in hint

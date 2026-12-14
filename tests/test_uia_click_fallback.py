@@ -305,3 +305,53 @@ def test_audit_masks_the_value_written_by_set_value(monkeypatch):
     assert "value" not in detail
     assert detail["len"] == 8
     assert "hunter2!" not in json.dumps(detail)
+
+
+def test_ui_forwards_max_depth_to_the_click_path(monkeypatch):
+    """`ui(click, max_depth=...)` used to be dropped: the hint pointed at a knob
+    the click path never read (#40 review)."""
+    seen = {}
+
+    def fake_find(wid, name, role=None, timeout=0.0, max_depth=12, max_nodes=2000):
+        seen["find"] = max_depth
+        return {"found": True, "candidates": [dict(ELEMENT)], "element": dict(ELEMENT),
+                "scanned": 1, "truncated": False, "max_depth": max_depth}
+
+    def fake_act(wid, name, action, **kwargs):
+        seen["act"] = kwargs.get("max_depth")
+        return _pattern_reply(wid, name, action)
+
+    monkeypatch.setattr(server, "focus_only", lambda wid: False)
+    monkeypatch.setattr(server.uia_mod, "find", fake_find)
+    monkeypatch.setattr(server.uia_mod, "act", fake_act)
+
+    payload = json.loads(server.ui(action="click", hwnd=42, name="Submit",
+                                   mode="auto", max_depth=20))
+
+    assert payload["ok"] is True
+    assert seen == {"find": 20, "act": 20}
+
+
+def test_click_miss_reports_the_search_boundary(monkeypatch):
+    monkeypatch.setattr(
+        server.uia_mod, "find",
+        lambda wid, name, role=None, timeout=0.0, max_depth=12, max_nodes=2000: {
+            "found": False,
+            "candidates": [],
+            "max_depth": max_depth,
+            "scanned": 230,
+            "truncated": False,
+            "error": "no visible element matching '125%' with role 'ListItem'; "
+                     f"searched to depth {max_depth} (230 nodes) - "
+                     "raise max_depth if the target sits deeper",
+        },
+    )
+
+    monkeypatch.setattr(server, "focus_only", lambda wid: False)
+
+    with pytest.raises(ToolError) as excinfo:
+        server.click_element(name="125%", mode="auto")
+
+    message = str(excinfo.value)
+    assert "searched to depth 12" in message
+    assert "raise max_depth" in message

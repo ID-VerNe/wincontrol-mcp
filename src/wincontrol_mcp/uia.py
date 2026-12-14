@@ -343,6 +343,7 @@ def _scan(
     rows: list[tuple[float, object]] = []
     scanned = 0
     truncated = False
+    depth_reached = 0
     started = time.monotonic()
     while queue:
         if time.monotonic() > deadline:
@@ -353,6 +354,7 @@ def _scan(
             break
         ctrl, level = queue.popleft()
         scanned += 1
+        depth_reached = max(depth_reached, level)
         try:
             info = element_info(ctrl, level)
         except Exception:
@@ -368,6 +370,7 @@ def _scan(
     stats = {
         "scanned": scanned,
         "truncated": truncated,
+        "depth_reached": depth_reached,
         "elapsed_s": round(time.monotonic() - started, 3),
     }
     return rows, stats
@@ -397,6 +400,28 @@ def _top(
     return out
 
 
+def miss_hint(max_depth: int, stats: dict) -> str:
+    """Why the scan ended without a hit - and which knob would change that.
+
+    "raise max_depth" is only true when the tree was searched to the requested
+    depth. A scan cut short by the time budget or ``max_nodes`` reached a
+    shallower level, and telling the caller to raise the depth there sends them
+    after the wrong knob (measured: a 40x20 tree stops at depth 10 with the
+    default budget).
+    """
+    scanned = stats.get("scanned")
+    reached = stats.get("depth_reached")
+    if stats.get("truncated"):
+        return (
+            f"stopped early after {scanned} nodes (reached depth {reached}) - "
+            "raise timeout or max_nodes first, they bound the scan before max_depth does"
+        )
+    return (
+        f"searched to depth {max_depth} ({scanned} nodes) - "
+        "raise max_depth if the target sits deeper"
+    )
+
+
 def find_in_roots(
     roots: list,
     name: str,
@@ -406,6 +431,7 @@ def find_in_roots(
     max_nodes: int = 2000,
 ) -> dict:
     """Breadth-first search over the given UIA roots."""
+    max_depth = max(0, int(max_depth))
     rows, stats = _scan(roots, name, role, timeout, max_depth, max_nodes)
     candidates = [info for info, _ctrl in _top(rows)]
     # Fuzzy-only matches are candidates, not a hit: clicking a guess is worse
@@ -424,8 +450,7 @@ def find_in_roots(
         result["error"] = (
             f"no visible element matching {name!r}"
             + (f" with role {role!r}" if role else "")
-            + f"; searched to depth {max_depth} ({stats['scanned']} nodes) - "
-            "raise max_depth if the target sits deeper"
+            + "; " + miss_hint(max_depth, stats)
         )
     return result
 
@@ -504,6 +529,7 @@ def read_element(
     Reading element identity and value from the same control keeps an
     assertion self-consistent.
     """
+    max_depth = max(0, int(max_depth))
     rows, stats = _scan(
         _roots(hwnd, include_renderer), name, role, 0.0, max_depth, max_nodes
     )
@@ -512,11 +538,16 @@ def read_element(
         "found": False,
         "element": None,
         "candidates": [info for info, _ctrl in _top(rows)[:3]],
+        "max_depth": max_depth,
         "stats": stats,
     }
     if not top or top[0][0]["score"] < MIN_HIT_SCORE:
-        result["error"] = f"no visible element matching {name!r}" + (
-            f" with role {role!r}" if role else ""
+        # expect() decides on this dict, so the depth boundary has to be here
+        # too - otherwise a too-shallow assertion reads as "the element is gone".
+        result["error"] = (
+            f"no visible element matching {name!r}"
+            + (f" with role {role!r}" if role else "")
+            + "; " + miss_hint(max_depth, stats)
         )
         return result
     info, ctrl = dict(top[0][0]), top[0][1]
@@ -754,6 +785,7 @@ def act(
         raise ValueError(f"unknown pattern action: {action!r}")
     if action == "set_value" and value is None:
         raise ValueError("value is required for set_value")
+    max_depth = max(0, int(max_depth))
     rows, stats = _scan(
         _roots(hwnd, include_renderer), name, role, timeout, max_depth, max_nodes
     )
@@ -768,8 +800,7 @@ def act(
             + (f" with role {role!r}" if role else "")
             + f" in hwnd {hwnd}"
             + (f"; closest: {cands}" if cands else "")
-            + f"; searched to depth {max_depth} ({stats['scanned']} nodes) - "
-            "raise max_depth if the target sits deeper"
+            + "; " + miss_hint(max_depth, stats)
         )
     info, ctrl = dict(top[0][0]), top[0][1]
     info["patterns"] = patterns(ctrl)

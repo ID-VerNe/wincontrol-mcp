@@ -1475,19 +1475,26 @@ _PATTERN_ACTIONS = ("invoke", "expand", "collapse", "select", "set_value")
 
 
 def _element_or_raise(
-    wid: int, wtitle: str, name: str, role: str | None, timeout: float
+    wid: int,
+    wtitle: str,
+    name: str,
+    role: str | None,
+    timeout: float,
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
 ) -> dict:
-    """uia.find(), turning a miss into a ToolError that lists the closest names."""
-    found = uia_mod.find(wid, name, role=role, timeout=timeout)
+    """uia.find(), turning a miss into a ToolError that lists the closest names.
+
+    The depth boundary comes from ``uia.find``'s own error text (``miss_hint``)
+    so the click, pattern and find paths cannot drift apart.
+    """
+    found = uia_mod.find(wid, name, role=role, timeout=timeout, max_depth=max_depth)
     if not found["found"]:
         cands = ", ".join(
             f"{c['name']!r} ({c['role']}, score={c['score']})" for c in found["candidates"]
         )
         raise ToolError(
-            f"no visible element matching {name!r} in {wtitle!r}"
+            f"{found.get('error') or f'no visible element matching {name!r}'} in {wtitle!r}"
             + (f"; closest: {cands}" if cands else "")
-            + f"; searched to depth {found.get('max_depth')} "
-            f"({found.get('scanned')} nodes) - raise max_depth if the target sits deeper"
         )
     return found["element"]
 
@@ -1509,10 +1516,13 @@ def _pattern_click(
     role: str | None,
     timeout: float,
     fallback: bool,
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
 ) -> str:
     """Activate an element through UIA patterns: no foreground, no cursor."""
     try:
-        result = uia_mod.act(wid, name, "click", role=role, timeout=timeout)
+        result = uia_mod.act(
+            wid, name, "click", role=role, timeout=timeout, max_depth=max_depth
+        )
     except Exception as exc:
         raise ToolError(
             f"could not click {name!r} in {wtitle!r}: the window stays in the background "
@@ -1545,6 +1555,7 @@ def click_element(
     timeout: float = 0.0,
     focus: bool = True,
     mode: str = "auto",
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
 ) -> str:
     """Find a UIA element by name and activate it.
 
@@ -1569,7 +1580,7 @@ def click_element(
         )
     _ensure_injectable(wid)
     if _dry_run_enabled():
-        element = _element_or_raise(wid, wtitle, name, role, timeout)
+        element = _element_or_raise(wid, wtitle, name, role, timeout, max_depth)
         planned = uia_mod.planned_via("click", element.get("patterns") or [])
         return _dry_run_result(
             "click_element", hwnd=wid, title=wtitle, name=element["name"],
@@ -1582,11 +1593,13 @@ def click_element(
         if is_minimized(wid):
             show_window(wid, restore=True, activate=False)
             time.sleep(0.25)
-        return _pattern_click(wid, wtitle, name, role, timeout, fallback=False)
+        return _pattern_click(
+            wid, wtitle, name, role, timeout, fallback=False, max_depth=max_depth
+        )
     if is_minimized(wid):
         show_window(wid, restore=True)
         time.sleep(0.25)
-    element = _element_or_raise(wid, wtitle, name, role, timeout)
+    element = _element_or_raise(wid, wtitle, name, role, timeout, max_depth)
     center = element.get("center")
     foreground = _is_foreground(wid, focus)
     if mode == "mouse":
@@ -1606,7 +1619,9 @@ def click_element(
                 f"double={double} cannot be delivered. Focus the window and retry "
                 "with mode='mouse', or use mode='pattern' for a plain activation."
             )
-        return _pattern_click(wid, wtitle, name, role, timeout, fallback=True)
+        return _pattern_click(
+            wid, wtitle, name, role, timeout, fallback=True, max_depth=max_depth
+        )
     if not center:
         raise ToolError(f"element {name!r} has no clickable bounding box")
     click(center[0], center[1], button=button, double=double)
@@ -1653,7 +1668,7 @@ def pattern_element(
     text = "" if value is None else str(value)
     _ensure_injectable(wid)
     if _dry_run_enabled():
-        element = _element_or_raise(wid, wtitle, name, role, timeout)
+        element = _element_or_raise(wid, wtitle, name, role, timeout, max_depth)
         supported = element.get("patterns") or []
         planned = uia_mod.planned_via(action, supported)
         if not planned:
@@ -2371,6 +2386,7 @@ def ui(
         return click_element(
             hwnd=hwnd, name=name, role=role, title=title, button=button,
             double=double, timeout=timeout, focus=focus, mode=mode,
+            max_depth=max_depth,
         )
     if action in _PATTERN_ACTIONS:
         if not name:
