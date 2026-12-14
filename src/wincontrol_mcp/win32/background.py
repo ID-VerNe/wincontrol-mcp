@@ -12,12 +12,16 @@ import time
 from ctypes import wintypes
 
 from wincontrol_mcp.win32.structures import (
+    GUITHREADINFO,
     HTMENU,
     MK_LBUTTON,
     MK_MBUTTON,
     MK_RBUTTON,
     POINT,
+    WM_CHAR,
     WM_COMMAND,
+    WM_KEYDOWN,
+    WM_KEYUP,
     WM_LBUTTONDOWN,
     WM_LBUTTONUP,
     WM_MBUTTONDOWN,
@@ -30,6 +34,7 @@ from wincontrol_mcp.win32.structures import (
     WM_RBUTTONUP,
     user32,
 )
+from wincontrol_mcp.win32.input import resolve_key
 from wincontrol_mcp.win32.window import window_rect
 
 BUTTON_MESSAGES = {
@@ -147,3 +152,70 @@ def scroll(hwnd: int, amount: int, x: int | None = None, y: int | None = None) -
         wintypes.HWND(hwnd), WM_MOUSEWHEEL, (delta & 0xFFFF) << 16, _lparam(x, y)
     )
     return {"client": (cx, cy), "screen": (x, y)}
+
+
+def focus_target(hwnd: int) -> dict:
+    """The control that owns keyboard focus in hwnd's thread, else hwnd.
+
+    Explorer's inline rename puts the edit control in the same UI thread, so
+    WM_CHAR has to go to ``hwndFocus``; posting it to the frame is dropped and
+    the rename never commits.
+    """
+    tid = int(user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), None) or 0)
+    if tid:
+        info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
+        if user32.GetGUIThreadInfo(tid, ctypes.byref(info)) and info.hwndFocus:
+            return {"hwnd": int(info.hwndFocus), "target": "focus"}
+    return {"hwnd": int(hwnd), "target": "window"}
+
+
+def _char_units(text: str) -> list[int]:
+    raw = text.encode("utf-16-le")
+    return [int.from_bytes(raw[i:i + 2], "little") for i in range(0, len(raw), 2)]
+
+
+def key(hwnd: int, tokens: list[str]) -> dict:
+    """Post keyboard messages to the focused control of hwnd.
+
+    tokens: "text:..." types literal text (one WM_CHAR per UTF-16 unit); a
+    single printable character is treated as text; a named key posts
+    WM_KEYDOWN + WM_KEYUP only - the target's message loop translates it into
+    the character, so posting WM_CHAR as well would double it. Modifier combos
+    are rejected on purpose: posted messages carry no keyboard state, so
+    "ctrl+a" would arrive as a bare "a".
+    """
+    target = focus_target(hwnd)
+    hwnd_target = wintypes.HWND(target["hwnd"])
+    stats = {"chars": 0, "keydowns": 0, "keyups": 0}
+    keys: list[str] = []
+    for raw in tokens:
+        token = str(raw).strip()
+        if not token:
+            continue
+        if token.lower().startswith("text:"):
+            text = token[5:]
+            for unit in _char_units(text):
+                user32.PostMessageW(hwnd_target, WM_CHAR, unit, 1)
+                stats["chars"] += 1
+            continue
+        if "+" in token:
+            raise ValueError(
+                f"background key does not support modifier combos ({token!r}): "
+                "posted messages carry no keyboard state"
+            )
+        if len(token) == 1 and token.isprintable():
+            for unit in _char_units(token):
+                user32.PostMessageW(hwnd_target, WM_CHAR, unit, 1)
+                stats["chars"] += 1
+            continue
+        vk = resolve_key(token)
+        user32.PostMessageW(hwnd_target, WM_KEYDOWN, vk, 1)
+        stats["keydowns"] += 1
+        # No WM_CHAR here on purpose: the target's own message loop runs
+        # TranslateMessage, which turns this WM_KEYDOWN into the character.
+        # Posting the character as well doubles it (measured with probe.py:
+        # one "enter" produced "\\n\\n").
+        user32.PostMessageW(hwnd_target, WM_KEYUP, vk, 0xC0000001)
+        stats["keyups"] += 1
+        keys.append(token.lower())
+    return {"target": target["target"], "hwnd": target["hwnd"], "keys": keys, **stats}

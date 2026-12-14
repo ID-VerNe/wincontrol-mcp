@@ -4,7 +4,7 @@ Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 
 
 - **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮；**视觉目标不要让 agent 自己算坐标**
 - **13 个精简工具**：变化检测、UIA、窗口、鼠标、键盘、剪贴板、等待、断言、后台输入都按动作合并，避免几十个碎片工具占上下文
-- **后台操作**：`background(action="click|menu|scroll")` 不抢前台、不动物理光标（覆盖有限，见文档）
+- **后台操作**：`background(action="click|menu|scroll|key")` 不抢前台、不动物理光标；`key` 把 Enter/Tab/文本投递到该线程持焦点的控件，补上"改完名字怎么提交"这一步（覆盖有限，见文档）
 - **后台 UIA 模式**：`ui(action="invoke|expand|collapse|select|set_value")` 走 Invoke / ExpandCollapse / SelectionItem / Value 模式，不聚焦、不动光标，用户正在用机时也能驱动后台窗口；`ui(action="click")` 前台被锁时自动降级到这些模式
 - **Chromium tab**：`window(action="tabs")` 列出 Chrome/Edge 标签页，`window(action="activate_tab")` 按 index 或标题切换
 - **两种入口**：stdio MCP server，或同能力的 CLI（适合不能注册本地 MCP 的宿主）
@@ -66,7 +66,7 @@ wincontrol_mcp/
 │   │   ├── clipboard.py     # CF_UNICODETEXT 剪贴板读写、占用重试
 │   │   ├── input.py         # SendInput / mouse_event / Unicode 输入
 │   │   ├── capture.py       # PrintWindow 离屏渲染、PNG/JPEG 编码
-│   │   ├── background.py    # post 消息：background 的 click/menu/scroll
+│   │   ├── background.py    # post 消息：background 的 click/menu/scroll/key
 │   │   ├── chrome.py        # Chromium tab 枚举/切换（UIA + 顶层窗口回退）
 │   │   └── process.py       # 提权/完整性查询、进程映像路径
 │   └── dexter/
@@ -99,7 +99,7 @@ wincontrol_mcp/
 | `keys` | `action="press|send|hold|release|repeat"`：组合键、键序列、按住/释放、重复 |
 | `type_text` | Unicode 文本输入（CJK/emoji 安全），`enter=True` 可回车 |
 | `clipboard` | `action="get|set"`：读写剪贴板 Unicode 文本 |
-| `background` | `action="click|menu|scroll"`：向窗口消息队列注入，不抢前台、不动物理光标 |
+| `background` | `action="click|menu|scroll|key"`：向窗口消息队列注入，不抢前台、不动物理光标；`key` 投递到持焦点的控件（`text:...`、单字符、键名） |
 | `system_info` | 虚拟桌面、monitors/DPI、提权/完整性级别、光标；`action="relaunch_elevated"` 走 UAC 重启 |
 
 参数、返回值和实测边界见 [docs/tools.md](docs/tools.md)。
@@ -163,7 +163,7 @@ python wincontrol_cli.py dexter "Click the CLICK ME button." --window "<title>"
 1. **UIPI / 完整性级别**：普通权限进程（默认 `medium`）无法向管理员/高完整性窗口注入输入。`system_info()` 返回 `elevated` 与 `integrity`；目标进程级别更高时，`type_text`、`keys`、`ui click`、`background`、`dexter_act` 会在聚焦/注入前直接报错，不再静默失败。需要控制管理员窗口时，用 `system_info(action="relaunch_elevated")`（或 `python -m wincontrol_mcp info --relaunch`）走 UAC；新进程是独立控制台，**不会接管当前 MCP stdio**，要让 MCP 宿主以管理员身份重启。`WINCONTROL_DRY_RUN=1` 下只返回命令、不弹 UAC。
 2. **完全控制权**：等于把鼠标键盘交给 agent。所有变更动作写 `actions.log`，便于复查。
 3. **Dexter-1 只会鼠标**：不会键盘、不会规划、不会判断任务完成；规划与校验仍归 agent。
-4. **后台消息覆盖有限**：原生菜单用 `background(action="menu")`（WM_COMMAND）可靠；自绘控件、Chromium/Electron 基本无效。
+4. **后台消息覆盖有限**：原生菜单用 `background(action="menu")`（WM_COMMAND）可靠，键盘提交用 `background(action="key")` 对常规 Win32 控件有效；自绘控件、Chromium/Electron 基本无效，且 `key` 不支持修饰键组合。
 
 ## License
 
