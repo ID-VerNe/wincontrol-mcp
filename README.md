@@ -3,7 +3,7 @@
 Windows 鼠标键盘控制 MCP（Model Context Protocol）服务，内置本地 **Dexter-1 0.8B VLA** 模型做视觉点击：agent 只下"点哪里"的自然语言指令，不需要自己从截图里估坐标。
 
 - **默认点击路径**：`dexter_act(instruction)` → 本地 Dexter 看截图、定位、执行左/右键点击或滚轮；**视觉目标不要让 agent 自己算坐标**
-- **12 个精简工具**：变化检测、UIA、窗口、鼠标、键盘、剪贴板、等待、后台输入都按动作合并，避免几十个碎片工具占上下文
+- **13 个精简工具**：变化检测、UIA、窗口、鼠标、键盘、剪贴板、等待、断言、后台输入都按动作合并，避免几十个碎片工具占上下文
 - **后台操作**：`background(action="click|menu|scroll")` 不抢前台、不动物理光标（覆盖有限，见文档）
 - **后台 UIA 模式**：`ui(action="invoke|expand|collapse|select|set_value")` 走 Invoke / ExpandCollapse / SelectionItem / Value 模式，不聚焦、不动光标，用户正在用机时也能驱动后台窗口；`ui(action="click")` 前台被锁时自动降级到这些模式
 - **Chromium tab**：`window(action="tabs")` 列出 Chrome/Edge 标签页，`window(action="activate_tab")` 按 index 或标题切换
@@ -51,7 +51,7 @@ opencode mcp add wincontrol --global -- <python> -m wincontrol_mcp.server
 ```
 wincontrol_mcp/
 ├── src/wincontrol_mcp/
-│   ├── server.py            # 12 个 MCP 工具：参数校验、审计、dexter_act 编排
+│   ├── server.py            # 13 个 MCP 工具：参数校验、审计、dexter_act 编排
 │   ├── cli.py               # 同能力的命令行前端
 │   ├── selftest.py          # stdio 冒烟 + 真实注入自检
 │   ├── probe.py             # 自检用临时 Win32 窗口（记录文本/按键/点击）
@@ -74,7 +74,7 @@ wincontrol_mcp/
 │       └── driver.py        # 闭环驱动（在 dexter venv 里独立运行）
 ├── docs/
 │   ├── architecture.md      # 分层、数据流、线程与错误模型
-│   ├── tools.md             # 12 个工具的参数与边界
+│   ├── tools.md             # 13 个工具的参数与边界
 │   └── dexter.md            # Dexter-1 接入、协议、调参、排障
 ├── pyproject.toml
 ├── server.py                # 兼容 shim
@@ -82,7 +82,7 @@ wincontrol_mcp/
 └── dexter_driver.py         # 兼容 shim
 ```
 
-运行时产物统一在 `var/`（可用 `WINCONTROL_DATA_DIR` 覆盖）：`actions.log`、`server_stderr.log`、`dexter_server.log`、`dexter_server.pid`、`dexter_runs/`、`selftest.png`。
+运行时产物统一在 `var/`（可用 `WINCONTROL_DATA_DIR` 覆盖）：`actions.log`、`server_stderr.log`、`dexter_server.log`、`dexter_server.pid`、`dexter_runs/`、`evidence/`、`selftest.png`。
 
 ## 工具一览
 
@@ -93,6 +93,7 @@ wincontrol_mcp/
 | `image_diff` | 两张图逐像素比较，返回 changed_ratio、变化并集 bbox |
 | `window` | `action="list|focus|rect|state|close|to_monitor|tabs|activate_tab"`：枚举、前台、摆放、最小化/最大化、关闭、跨屏移动；`tabs`/`activate_tab` 仅 Chromium |
 | `wait` | `action="open|closed|title"`：等窗口出现、关闭或标题变化，替代固定 sleep |
+| `expect` | `kind="window|element|region|process"`：只读断言；失败返回 `ok=false` + `var/evidence/` 截图/UIA 快照 |
 | `ui` | `action="tree|find|click|invoke|expand|collapse|select|set_value"`：UIA 查树、按可访问名定位；`click` 能前台就物理点击、前台被锁则降级模式操作；其余 action 纯 UIA 模式，后台窗口可用 |
 | `mouse` | `action="click|move|down|up|scroll|drag"`：鼠标全操作；click 支持 modifiers/count/interval |
 | `keys` | `action="press|send|hold|release|repeat"`：组合键、键序列、按住/释放、重复 |

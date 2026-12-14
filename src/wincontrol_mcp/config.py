@@ -34,3 +34,5 @@ DATA_DIR = _default_data_dir()
 ACTIONS_LOG = os.path.join(DATA_DIR, "actions.log")
 SERVER_STDERR_LOG = os.path.join(DATA_DIR, "server_stderr.log")
 SELFTEST_IMAGE = os.path.join(DATA_DIR, "selftest.png")
+# Screenshots and UIA snapshots captured when an `expect` assertion fails.
+EVIDENCE_DIR = os.path.join(DATA_DIR, "evidence")

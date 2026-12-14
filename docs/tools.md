@@ -2,7 +2,7 @@
 
 ## 设计原则
 
-服务只暴露 **12 个工具**。窗口、UIA、鼠标、键盘、等待等原先的碎片工具已按 `action` 合并；参数和返回值仍保持 JSON/文本可读。需要具体动作时先看对应工具的 `action`。
+服务只暴露 **13 个工具**。窗口、UIA、鼠标、键盘、等待等原先的碎片工具已按 `action` 合并；参数和返回值仍保持 JSON/文本可读。需要具体动作时先看对应工具的 `action`。
 
 窗口类参数统一为 `title`（标题子串）或 `hwnd`（二选一）；长链路优先传 `hwnd`，避免标题随页面变化。所有坐标、`bbox`、`rect` 都是**虚拟桌面物理像素**。
 
@@ -53,6 +53,7 @@ dexter_act(instruction, window?, hwnd?, x?, y?, width?, height?,
 - `dry_run=True` 只返回计划目标，不点击
 - 连续 N 步 `impossible`/`none` 会提前中止，返回 `aborted="target_outside_capture"` 与捕获信息
 - 失败/超时默认把光标放回调用起点
+- 返回新增 `title_before` / `title_after`、`foreground_after`、`cursor_after`、`element_after`（最后一个点击/滚轮点下的 UIA 元素；UIA 看不到时为 `null`，用于回答「到底点中了什么」）
 
 ## 窗口与等待
 
@@ -87,6 +88,41 @@ wait(action, title?, hwnd?, state="visible", timeout=10,
 - `action="closed"`：等 `IsWindow` 销毁
 - `action="title"`：等指定窗口标题变化；`title` 是窗口选择器，不是期望标题；按 `hwnd` 监视时不要同时传 `title`，`foreground=True` 监视前台窗口
 - 轮询间隔夹到 0.02–1.0s；超时报最后状态和相近标题
+
+## 断言
+
+### expect
+
+```text
+expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
+       name?, role?, value?, value_contains?, x?, y?, width?, height?,
+       baseline?, fingerprint?, changed?, threshold=16, pid?, process?,
+       running=True, timeout=0, interval=0.1, max_depth=8,
+       evidence=True, raise_on_fail=False)
+```
+
+只读断言：不聚焦、不点击、不输入。返回一个 JSON：
+
+```json
+{"ok": false, "kind": "element", "expected": {"name": "New folder", "exists": true},
+ "actual": {"found": false, "candidates": [{"name": "Old folder", "role": "ListItem"}]},
+ "elapsed_s": 0.12,
+ "evidence": {"screenshot": "var/evidence/20261214_103000_123_element.png",
+              "uia": "var/evidence/20261214_103000_123_element_uia.json",
+              "foreground": {"hwnd": 1234, "title": "Downloads", "pid": 4242}}}
+```
+
+| kind | 必填 | 说明 |
+|---|---|---|
+| `window` | `hwnd` 或 `title` | `exists` / `state` / `title_contains`；`state="visible"` 排除 minimized/hidden |
+| `element` | `hwnd`/`title` + `name` | `exists`；带 `value`/`value_contains` 时读 `ValuePattern.Value`，没有 ValuePattern 时 `value_error` 说明原因 |
+| `region` | `x/y/width/height` | `fingerprint` 精确比对；`baseline` + `changed=True/False` 做像素变化断言；`threshold` 是逐通道差阈值 |
+| `process` | `pid` 或 `process` | 按 `tasklist` 的 image name 判断 `running`；`process="explorer"` 自动补 `.exe` |
+
+- `timeout>0` 时 `window` / `element` / `process` 轮询到满足或超时；`region` 不轮询。`window` 的 `exists=False` 会等窗口消失。
+- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与 `_uia.json`（窗口/元素场景），结果里带路径；`evidence=False` 可关闭。
+- `WINCONTROL_DRY_RUN=1` 下不写证据（整条路径只读）。
+- `raise_on_fail=True` 把失败变成 `ToolError`，内容仍是上面的 JSON；默认返回 `ok=false`，让 agent 自己分支或重试。
 
 ## UI Automation
 

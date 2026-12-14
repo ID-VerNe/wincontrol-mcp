@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import base64
 import functools
+import io
 import json
 import os
 import subprocess
@@ -57,7 +58,7 @@ from PIL import ImageGrab
 from wincontrol_mcp import uia as uia_mod
 from wincontrol_mcp import vision as vision_mod
 from wincontrol_mcp.audit import audit as _audit, text_payload as _text_payload
-from wincontrol_mcp.config import SERVER_STDERR_LOG
+from wincontrol_mcp.config import EVIDENCE_DIR, SERVER_STDERR_LOG
 from wincontrol_mcp.dexter.service import (
     DEXTER_CAPTURE_H,
     DEXTER_CAPTURE_W,
@@ -122,6 +123,7 @@ from wincontrol_mcp.win32.window import (
     set_window_state as window_set_state,
     show_window,
     window_candidates,
+    window_class,
     window_pid,
     window_rect,
     window_state,
@@ -254,6 +256,80 @@ def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
 def _foreground_info() -> tuple[int, str]:
     wid = int(foreground_window())
     return wid, (window_title(wid) if wid else "")
+
+
+def _foreground_snapshot() -> dict:
+    """Window identity of the current foreground, for expect/dexter evidence."""
+    wid, title = _foreground_info()
+    return {
+        "hwnd": wid,
+        "title": title,
+        "class": window_class(wid) if wid else "",
+        "pid": window_pid(wid) if wid else 0,
+    }
+
+
+# ------------------------------------------------------------- evidence bundle
+
+def _evidence_path(kind: str, suffix: str) -> str:
+    os.makedirs(EVIDENCE_DIR, exist_ok=True)
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
+    return os.path.join(EVIDENCE_DIR, f"{stamp}_{kind}{suffix}")
+
+
+def _save_png(img, kind: str) -> str:
+    path = _evidence_path(kind, ".png")
+    img.save(path)
+    return path
+
+
+def _save_json(payload: dict, kind: str) -> str:
+    path = _evidence_path(kind, ".json")
+    with open(path, "w", encoding="utf-8") as fh:
+        json.dump(payload, fh, ensure_ascii=False, indent=2)
+    return path
+
+
+def _evidence_image(wid: int | None = None, bbox=None):
+    """Screenshot for a failed assertion; window capture first, screen fallback."""
+    if wid is not None:
+        img = _print_window(wid)
+        if img is not None:
+            return img
+        left, top, right, bottom = extended_frame_rect(wid)
+        vx, vy, vw, vh = virtual_screen()
+        bbox = (max(vx, left), max(vy, top), min(vx + vw, right), min(vy + vh, bottom))
+    return ImageGrab.grab(bbox=bbox, all_screens=True) if bbox else ImageGrab.grab(all_screens=True)
+
+
+def _collect_evidence(
+    kind: str,
+    wid: int | None = None,
+    bbox=None,
+    image=None,
+) -> dict:
+    """Best-effort screenshot + UIA snapshot for a failed expect.
+
+    Never raises: a failure to capture must not hide the assertion result.
+    """
+    evidence: dict = {}
+    try:
+        img = image if image is not None else _evidence_image(wid=wid, bbox=bbox)
+        if img is not None:
+            evidence["screenshot"] = _save_png(img, kind)
+    except Exception as exc:
+        evidence["screenshot_error"] = f"{type(exc).__name__}: {exc}"
+    if wid is not None:
+        try:
+            tree = uia_mod.tree(wid, depth=3, text_only=True, max_nodes=400)
+            evidence["uia"] = _save_json(tree, f"{kind}_uia")
+        except Exception as exc:
+            evidence["uia_error"] = f"{type(exc).__name__}: {exc}"
+    try:
+        evidence["foreground"] = _foreground_snapshot()
+    except Exception as exc:
+        evidence["foreground_error"] = f"{type(exc).__name__}: {exc}"
+    return evidence
 
 
 def _ensure_injectable(wid: int | None, context: str = "target window") -> None:
@@ -420,10 +496,13 @@ server = MCPServer(
         "machine and the target window must stay in the background, drive it with "
         "ui(action='invoke'/'select'/'expand'/'collapse'/'set_value'): UIA patterns "
         "need no focus, while clicks and dexter_act do. screenshot inspects "
-        "before/after. window, keys, type_text, clipboard, wait and background cover "
-        "targeted actions; window(action='tabs') lists Chromium tabs. Coordinates are "
-        "virtual-desktop physical pixels. Elevated windows reject input unless this "
-        "server is elevated; system_info reports that. Mutating actions go to actions.log."
+        "before/after; expect(kind='window'|'element'|'region'|'process') is the "
+        "read-only assertion for 'did the action actually take effect', and returns "
+        "a screenshot/UIA evidence bundle on failure. window, keys, type_text, "
+        "clipboard, wait and background cover targeted actions; window(action='tabs') "
+        "lists Chromium tabs. Coordinates are virtual-desktop physical pixels. "
+        "Elevated windows reject input unless this server is elevated; system_info "
+        "reports that. Mutating actions go to actions.log."
     ),
 )
 
@@ -2260,6 +2339,355 @@ def wait(
     raise ValueError("action must be open, closed or title")
 
 
+# ---------------------------------------------------------------- assertions
+
+_EXPECT_KINDS = ("window", "element", "region", "process")
+_EXPECT_WINDOW_STATES = {"visible", "exists", "normal", "maximized", "minimized"}
+
+
+def _window_actual(hwnd: int | None, title: str) -> dict:
+    """Current window row for an expect probe; found=False instead of raising."""
+    if hwnd is not None:
+        try:
+            if not user32.IsWindow(int(hwnd)):
+                return {"found": False, "hwnd": int(hwnd)}
+            wid = int(hwnd)
+        except Exception as exc:
+            return {"found": False, "hwnd": hwnd, "error": f"{type(exc).__name__}: {exc}"}
+    else:
+        needle = (title or "").strip()
+        if not needle:
+            return {"found": False, "error": "pass hwnd or title"}
+        try:
+            wid = find_window(needle)
+        except Exception as exc:
+            return {"found": False, "title": needle, "error": f"{type(exc).__name__}: {exc}"}
+        if wid is None:
+            return {"found": False, "title": needle}
+    try:
+        return {
+            "found": True,
+            "hwnd": wid,
+            "title": window_title(wid),
+            "state": window_state(wid),
+            "class": window_class(wid),
+            "pid": window_pid(wid),
+            "rect": list(window_rect(wid)),
+        }
+    except Exception as exc:
+        return {"found": False, "hwnd": wid, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _window_ok(actual: dict, exists: bool, state: str, title_contains: str) -> bool:
+    if bool(actual.get("found")) != bool(exists):
+        return False
+    if not exists:
+        return True
+    current = str(actual.get("state") or "")
+    if state == "visible" and current in ("minimized", "hidden", "cloaked"):
+        return False
+    if state not in ("visible", "exists") and current != state:
+        return False
+    needle = (title_contains or "").strip().lower()
+    if needle and needle not in str(actual.get("title") or "").lower():
+        return False
+    return True
+
+
+def _expect_window(
+    hwnd: int | None,
+    title: str,
+    exists: bool,
+    state: str,
+    title_contains: str,
+    timeout: float,
+    interval: float,
+) -> tuple[bool, dict]:
+    actual = _window_actual(hwnd, title)
+    if timeout > 0:
+        if exists and not actual.get("found"):
+            def probe():
+                row = _window_actual(hwnd, title)
+                return row if row.get("found") else None
+
+            row, _waited, _timed_out = poll_until(probe, timeout, interval)
+            if row:
+                actual = row
+        elif not exists and actual.get("found"):
+            def probe_gone():
+                row = _window_actual(hwnd, title)
+                return {"gone": True} if not row.get("found") else None
+
+            row, _waited, _timed_out = poll_until(probe_gone, timeout, interval)
+            if row:
+                actual = _window_actual(hwnd, title)
+    return _window_ok(actual, exists, state, title_contains), actual
+
+
+def _expect_element(
+    hwnd: int | None,
+    title: str,
+    name: str,
+    role: str | None,
+    exists: bool,
+    value: str | None,
+    value_contains: str | None,
+    timeout: float,
+    interval: float,
+    max_depth: int,
+) -> tuple[bool, dict, int | None]:
+    if not name.strip():
+        raise ValueError("expect(element) needs name")
+    try:
+        wid, wtitle = _resolve_window(hwnd, title)
+    except Exception as exc:
+        actual = {"found": False, "error": f"{type(exc).__name__}: {exc}"}
+        return (False == bool(exists)), actual, None
+    deadline = time.monotonic() + max(0.0, timeout)
+    while True:
+        found = uia_mod.find(wid, name, role=role, timeout=0.0, max_depth=max_depth)
+        if found["found"] or time.monotonic() >= deadline:
+            break
+        time.sleep(max(0.05, interval))
+    actual = {
+        "found": bool(found["found"]),
+        "hwnd": wid,
+        "window": wtitle,
+        "candidates": found.get("candidates", [])[:3],
+    }
+    ok = actual["found"] == bool(exists)
+    if found["found"]:
+        actual["element"] = found["element"]
+        if value is not None or value_contains is not None:
+            read = uia_mod.value_of(wid, name, role=role, timeout=0.0, max_depth=max_depth)
+            actual["value"] = read.get("value")
+            if read.get("error"):
+                actual["value_error"] = read["error"]
+            if value is not None:
+                ok = ok and read.get("value") == value
+            if value_contains is not None:
+                ok = ok and value_contains in (read.get("value") or "")
+    return ok, actual, wid
+
+
+def _expect_region(
+    x: int | None,
+    y: int | None,
+    width: int | None,
+    height: int | None,
+    baseline: str,
+    fingerprint: str,
+    changed: bool | None,
+    threshold: int,
+):
+    if None in (x, y, width, height):
+        raise ValueError("expect(region) needs x/y/width/height")
+    if changed is not None and not baseline:
+        raise ValueError("changed requires baseline")
+    bbox = (int(x), int(y), int(x) + int(width), int(y) + int(height))
+    img = ImageGrab.grab(bbox=bbox, all_screens=True)
+    actual = {
+        "bbox": list(bbox),
+        "size": list(img.size),
+        "fingerprint": vision_mod.fingerprint(img),
+    }
+    ok = True
+    if fingerprint:
+        ok = actual["fingerprint"] == fingerprint
+    if baseline:
+        buf = io.BytesIO()
+        img.save(buf, format="PNG")
+        current = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
+        try:
+            diff = vision_mod.diff(baseline, current, threshold=threshold)
+        except Exception as exc:
+            actual["diff_error"] = f"{type(exc).__name__}: {exc}"
+            return False, actual, img
+        actual.update(
+            {
+                "changed_ratio": diff["changed_ratio"],
+                "changed_pixels": diff["changed_pixels"],
+                "diff_bbox": diff["bbox"],
+                "mean_abs_diff": diff["mean_abs_diff"],
+            }
+        )
+        if changed is not None:
+            ok = ok and (bool(diff["changed_pixels"] > 0) == bool(changed))
+    return ok, actual, img
+
+
+def _list_processes() -> list[dict]:
+    """Image name + pid for every process, via tasklist (no extra dependency)."""
+    try:
+        proc = subprocess.run(
+            ["tasklist", "/FO", "CSV", "/NH"],
+            capture_output=True,
+            text=True,
+            encoding="mbcs",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            timeout=10,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return []
+    rows: list[dict] = []
+    for line in (proc.stdout or "").splitlines():
+        line = line.strip()
+        if not line.startswith('"'):
+            continue
+        parts = [part.strip('"') for part in line.split('","')]
+        if len(parts) < 2:
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        rows.append({"pid": pid, "name": parts[0]})
+    return rows
+
+
+def _expect_process(pid: int | None, process: str, running: bool) -> tuple[bool, dict]:
+    name = (process or "").strip().lower()
+    if pid is None and not name:
+        raise ValueError("expect(process) needs pid or process")
+    rows = _list_processes()
+    if pid is not None:
+        matches = [row for row in rows if row["pid"] == int(pid)]
+    else:
+        needle = name if name.endswith(".exe") else name + ".exe"
+        matches = [row for row in rows if row["name"].lower() == needle]
+    found = bool(matches)
+    actual = {"found": found, "running": found, "matches": matches[:5]}
+    if pid is not None:
+        actual["pid"] = int(pid)
+    if process:
+        actual["process"] = process
+    return found == bool(running), actual
+
+
+@server.tool()
+@safe
+def expect(
+    kind: str,
+    hwnd: int | None = None,
+    title: str = "",
+    exists: bool = True,
+    state: str = "visible",
+    title_contains: str = "",
+    name: str = "",
+    role: str | None = None,
+    value: str | None = None,
+    value_contains: str | None = None,
+    x: int | None = None,
+    y: int | None = None,
+    width: int | None = None,
+    height: int | None = None,
+    baseline: str = "",
+    fingerprint: str = "",
+    changed: bool | None = None,
+    threshold: int = 16,
+    pid: int | None = None,
+    process: str = "",
+    running: bool = True,
+    timeout: float = 0.0,
+    interval: float = 0.1,
+    max_depth: int = 8,
+    evidence: bool = True,
+    raise_on_fail: bool = False,
+) -> str:
+    """Assert that the UI is in the expected state (read-only).
+
+    kind="window": hwnd or title; checks exists/state/title_contains.
+    kind="element": hwnd/title + name/role; checks exists, and with
+      value/value_contains reads ValuePattern.Value.
+    kind="region": x/y/width/height + fingerprint and/or baseline; changed=True
+      means the region differs from baseline, changed=False means it matches.
+    kind="process": pid or process image name; checks running.
+
+    Returns {ok, kind, expected, actual, elapsed_s}; on failure it also writes
+    a screenshot + UIA snapshot under var/evidence/ and adds their paths.
+    raise_on_fail=True turns a failed assertion into a ToolError instead.
+    """
+    kind = (kind or "").strip().lower()
+    if kind not in _EXPECT_KINDS:
+        raise ValueError(f"kind must be one of {list(_EXPECT_KINDS)}, got {kind!r}")
+    if kind == "window":
+        state = (state or "visible").strip().lower()
+        if state not in _EXPECT_WINDOW_STATES:
+            raise ValueError(f"state must be one of {sorted(_EXPECT_WINDOW_STATES)}")
+    timeout = max(0.0, min(float(timeout), 120.0))
+    interval = max(0.02, min(float(interval), 1.0))
+    threshold = max(0, min(int(threshold), 254))
+    max_depth = max(0, min(int(max_depth), 12))
+    started = time.monotonic()
+    wid: int | None = None
+    bbox = None
+    image = None
+    if kind == "window":
+        ok, actual = _expect_window(
+            hwnd, title, exists, state, title_contains, timeout, interval
+        )
+        if actual.get("found"):
+            wid = int(actual["hwnd"])
+            bbox = tuple(actual["rect"]) if actual.get("rect") else None
+        expected = {
+            "exists": exists,
+            "state": state,
+            "title_contains": title_contains or None,
+        }
+    elif kind == "element":
+        ok, actual, wid = _expect_element(
+            hwnd, title, name, role, exists, value, value_contains,
+            timeout, interval, max_depth,
+        )
+        expected = {
+            "exists": exists,
+            "name": name,
+            "role": role,
+            "value": value,
+            "value_contains": value_contains,
+        }
+    elif kind == "region":
+        ok, actual, image = _expect_region(
+            x, y, width, height, baseline, fingerprint, changed, threshold
+        )
+        bbox = tuple(actual["bbox"])
+        expected = {
+            "bbox": list(bbox),
+            "fingerprint": fingerprint or None,
+            "changed": changed,
+            "threshold": threshold,
+        }
+    else:
+        ok, actual = _expect_process(pid, process, running)
+        expected = {"pid": pid, "process": process or None, "running": running}
+    payload = {
+        "ok": bool(ok),
+        "kind": kind,
+        "expected": expected,
+        "actual": actual,
+        "elapsed_s": round(time.monotonic() - started, 3),
+    }
+    if not ok and evidence and not _dry_run_enabled():
+        payload["evidence"] = _collect_evidence(kind, wid=wid, bbox=bbox, image=image)
+    audit_expected = dict(expected)
+    if audit_expected.get("value") is not None:
+        audit_expected.pop("value")
+        audit_expected.update(_text_payload(value))
+    if audit_expected.get("value_contains"):
+        audit_expected.pop("value_contains")
+        audit_expected.update(_text_payload(value_contains))
+    _audit(
+        "expect",
+        {"kind": kind, "ok": bool(ok), "expected": audit_expected,
+         "actual_keys": sorted(actual.keys()), "evidence": bool(payload.get("evidence"))},
+    )
+    text = json.dumps(payload, ensure_ascii=False)
+    if not ok and raise_on_fail:
+        raise ToolError(text)
+    return text
+
+
 @server.tool()
 @safe
 def dexter_act(
@@ -2427,6 +2855,7 @@ def dexter_act(
     if not move_cursor:
         argv.append("--hold-cursor")
     start_cursor = input_cursor_pos()
+    title_before = window_title(target_hwnd) if target_hwnd is not None else None
     result = None
     try:
         # The driver's warmup waits up to 180s on the websocket; leave room for
@@ -2456,6 +2885,33 @@ def dexter_act(
             payload["window_scale"] = dpi_scale(target_hwnd)
             payload["anchor"] = "center" if use_center else "topleft"
         payload["dry_run"] = bool(dry_run)
+        payload["title_before"] = title_before
+        payload["title_after"] = (
+            window_title(target_hwnd)
+            if target_hwnd is not None and user32.IsWindow(target_hwnd)
+            else None
+        )
+        try:
+            payload["foreground_after"] = _foreground_snapshot()
+        except Exception as exc:
+            payload["foreground_after"] = {"error": f"{type(exc).__name__}: {exc}"}
+        payload["cursor_after"] = list(input_cursor_pos())
+        last_gesture = None
+        for item in reversed(result.get("executed") or []):
+            if item.get("gesture") in ("left_click", "right_click", "scroll"):
+                last_gesture = item
+                break
+        if last_gesture is not None:
+            try:
+                payload["element_after"] = uia_mod.element_from_point(
+                    int(last_gesture["x"]), int(last_gesture["y"])
+                )
+            except Exception as exc:
+                payload["element_after"] = None
+                payload["element_after_error"] = f"{type(exc).__name__}: {exc}"
+        else:
+            payload["element_after"] = None
+        after_element = payload.get("element_after")
         _audit(
             "dexter_act",
             {
@@ -2467,6 +2923,10 @@ def dexter_act(
                 "finished": result.get("finished"),
                 "aborted": result.get("aborted"),
                 "dry_run": dry_run,
+                "title_after": payload.get("title_after"),
+                "element_after": (
+                    after_element.get("name") if isinstance(after_element, dict) else None
+                ),
             },
         )
         return json.dumps(payload, ensure_ascii=False)

@@ -393,6 +393,90 @@ def find(
     )
 
 
+def element_from_point(x: int, y: int) -> dict | None:
+    """Best-effort UIA element at a physical desktop point.
+
+    Returns the same ``role/name/automation_id/bbox/center`` shape as
+    ``element_info`` plus the supported ``patterns``, or None when nothing
+    resolves (games, canvas surfaces, or UIA unavailable). Read-only.
+    """
+    try:
+        auto = _auto()
+        root = auto.GetRootControl()
+        ctrl = root.ControlFromPoint(int(x), int(y))
+    except Exception:
+        return None
+    if ctrl is None:
+        return None
+    info = element_info(ctrl)
+    info["patterns"] = patterns(ctrl)
+    info["point"] = [int(x), int(y)]
+    return info
+
+
+def value_of(
+    hwnd: int,
+    name: str,
+    role: str | None = None,
+    timeout: float = 0.0,
+    max_depth: int = 8,
+    max_nodes: int = 2000,
+    include_renderer: bool = True,
+) -> dict:
+    """Read ``ValuePattern.Value`` from the best visible match (read-only).
+
+    Used by ``expect(element, value=...)``: ``find`` only reports the element
+    metadata, not the current value. A control without ValuePattern returns
+    ``found=True`` but ``value=None`` and an explanatory ``error``.
+    """
+    rows, stats = _scan(
+        _roots(hwnd, include_renderer), name, role, timeout, max_depth, max_nodes
+    )
+    top = _top(rows, limit=1, with_patterns=False)
+    if not top or top[0][0]["score"] < MIN_HIT_SCORE:
+        return {
+            "found": False,
+            "value": None,
+            "stats": stats,
+            "candidates": [info for info, _ctrl in _top(rows)[:3]],
+            "error": f"no visible element matching {name!r}"
+            + (f" with role {role!r}" if role else ""),
+        }
+    info, ctrl = dict(top[0][0]), top[0][1]
+    info.pop("score", None)
+    pat = _pattern(ctrl, "GetValuePattern")
+    if pat is None:
+        return {
+            "found": True,
+            "value": None,
+            "readonly": None,
+            "stats": stats,
+            "element": info,
+            "error": "control has no ValuePattern",
+        }
+    try:
+        value = pat.Value
+    except Exception as exc:
+        return {
+            "found": True,
+            "value": None,
+            "stats": stats,
+            "element": info,
+            "error": f"{type(exc).__name__}: {exc}",
+        }
+    try:
+        readonly = bool(pat.IsReadOnly)
+    except Exception:
+        readonly = None
+    return {
+        "found": True,
+        "value": None if value is None else str(value),
+        "readonly": readonly,
+        "stats": stats,
+        "element": info,
+    }
+
+
 # ------------------------------------------------------------- pattern actions
 
 def _unsupported(info: dict, action: str, needed: tuple[str, ...]) -> str:
