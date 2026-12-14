@@ -102,7 +102,7 @@ wait(action, title?, hwnd?, state="visible", timeout=10,
 expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
        name?, role?, value?, value_contains?, x?, y?, width?, height?,
        baseline?, fingerprint?, changed?, threshold=16, pid?, process?,
-       running=True, timeout=0, interval=0.1, max_depth=8,
+       running=True, timeout=0, interval=0.1, max_depth=12,
        evidence=True, raise_on_fail=False)
 ```
 
@@ -140,14 +140,14 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 
 ```text
 ui(action, hwnd?, title?, name?, role?, depth=3, text_only=True,
-   max_nodes=0, max_depth=8, timeout=0, button="left",
+   max_nodes=0, max_depth=12, timeout=0, button="left",
    double=False, focus=True, mode="auto", value=None)
 ```
 
 | action | 说明 |
 |---|---|
 | `tree` | 输出 UIA 树；`depth` / `text_only`；`max_nodes=0` 默认 400 |
-| `find` | 按 `name` / `role` 查找；返回 top-3 candidates，每个候选带 `patterns`（该控件真正支持的 UIA 模式）；`max_nodes=0` 默认 2000 |
+| `find` | 按 `name` / `role` 查找；返回 top-3 candidates，每个候选带 `patterns`（该控件真正支持的 UIA 模式）；`max_nodes=0` 默认 2000，`max_depth` 默认 12，结果带实际扫描深度 |
 | `click` | 找到元素后激活它：能切前台时按 bbox 中心物理点击，前台被锁时降级为模式操作（见 `mode`）；失败不点击 |
 | `invoke` | `InvokePattern.Invoke()`，缺失时回退 `LegacyIAccessiblePattern.DoDefaultAction()`；不抢前台、不动鼠标 |
 | `expand` / `collapse` | `ExpandCollapsePattern`；已是目标状态时返回 `noop: true` |
@@ -164,6 +164,7 @@ ui(action, hwnd?, title?, name?, role?, depth=3, text_only=True,
 
 `invoke` / `expand` / `collapse` / `select` / `set_value` 是**后台操作路径**：用户正在用机、窗口被判前台锁挡住时也能操作。返回值带 `via`（实际用到的 pattern）。控件不支持对应模式时直接报错，并列出它支持的 `patterns`。
 
+- `max_depth` 默认 **12**：WinUI 3 会把真正的控件（ComboBox 项、列表行）埋到 ListView → ScrollViewer → ItemContainer 之下，8 层很容易扫不到——实测「设置 → 系统 → 屏幕 → 缩放」的下拉项在 11～12 层，`depth=14` 整棵树才 231 个节点、约 0.22s。找不到时报错会写明 `searched to depth N (M nodes)`，看到 `raise max_depth` 就说明是扫浅了，不是元素不存在。
 - 最小化窗口会先用 `SW_SHOWNOACTIVATE` 还原（不抢前台），因为最小化时没有屏幕 `bbox` 可搜。
 - `set_value` 的 `value` 可以是空串（清空输入框），不传才报错。
 - `set_value` 写完后**读回校验**：返回 `value` 是读回值，`applied` 表示是否与写入一致（`true`/`false`，控件不暴露 `Value` 时为 `null`）。`applied=false` 时结果带 `warning`——控件接受了 `SetValue()` 却没变，说明它只把 ValuePattern 当摆设（Explorer 地址栏就是这样），别把它当成写成功了。

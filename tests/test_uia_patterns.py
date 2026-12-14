@@ -319,3 +319,50 @@ def test_missing_uiautomation_names_package_and_interpreter(monkeypatch):
     message = str(excinfo.value)
     assert "uiautomation>=2.0.29" in message
     assert sys.executable in message
+
+
+def _nested(depth, leaf):
+    """A chain of `depth` unnamed containers with `leaf` at the bottom."""
+    node = leaf
+    for _ in range(depth):
+        node = FakeControl(role="PaneControl", children=[node])
+    return node
+
+
+def test_select_reaches_a_winui_dropdown_item_by_default(install):
+    """Settings' scaling dropdown sits ~11 levels deep; the old depth 8 lost it (#40)."""
+    calls = []
+    leaf = FakeControl("125% (推荐)", role="ListItemControl",
+                       select=_Selection(calls, selected=False))
+    install(_nested(11, leaf))
+    assert uia.act(1, "125%", "select")["selected"] is True
+    assert calls == [("SelectionItem", "Select")]
+
+
+def test_the_old_depth_really_missed_that_item(install):
+    """The default is what changed, so the test must fail at the old value."""
+    install(_nested(11, FakeControl("125% (推荐)", role="ListItemControl",
+                                    select=_Selection([], selected=False))))
+    with pytest.raises(RuntimeError) as excinfo:
+        uia.act(1, "125%", "select", max_depth=8)
+    assert "searched to depth 8" in str(excinfo.value)
+
+
+def test_act_miss_names_the_depth_boundary(install):
+    install(_nested(15, FakeControl("125% (推荐)", role="ListItemControl")))
+    with pytest.raises(RuntimeError) as excinfo:
+        uia.act(1, "125%", "select")
+    message = str(excinfo.value)
+    assert f"searched to depth {uia.DEFAULT_MAX_DEPTH}" in message
+    assert "raise max_depth" in message
+
+
+def test_find_reports_the_depth_it_searched(install):
+    install(FakeControl("Subtotal", role="TextControl"))
+    miss = uia.find(1, "nothing like this")
+    assert miss["found"] is False
+    assert miss["max_depth"] == uia.DEFAULT_MAX_DEPTH
+    assert "raise max_depth" in miss["error"]
+    hit = uia.find(1, "Subtotal")
+    assert hit["found"] is True
+    assert hit["max_depth"] == uia.DEFAULT_MAX_DEPTH

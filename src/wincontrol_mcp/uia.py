@@ -24,6 +24,11 @@ MIN_SEARCH_SECONDS = 0.6
 MAX_NAME_CHARS = 200
 MIN_HIT_SCORE = 0.8
 
+# Search depth default: WinUI 3 puts real controls (ComboBox items, list rows)
+# below 8 levels of ListView/ScrollViewer/ItemContainer scaffolding - the Windows
+# Settings scaling dropdown needs 12 - while a deeper default costs ~30ms.
+DEFAULT_MAX_DEPTH = 12
+
 # How long SetValue may take to show up in Value before it counts as a no-op.
 VALUE_SETTLE_SECONDS = 0.2
 
@@ -320,7 +325,7 @@ def _scan(
     name: str,
     role: str | None = None,
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
 ) -> tuple[list[tuple[float, object]], dict]:
     """Breadth-first search keeping the live controls, best score first."""
@@ -397,7 +402,7 @@ def find_in_roots(
     name: str,
     role: str | None = None,
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
 ) -> dict:
     """Breadth-first search over the given UIA roots."""
@@ -406,13 +411,21 @@ def find_in_roots(
     # Fuzzy-only matches are candidates, not a hit: clicking a guess is worse
     # than reporting the closest three names.
     found = bool(candidates) and candidates[0]["score"] >= MIN_HIT_SCORE
-    result = {"found": found, "candidates": candidates, **stats}
+    result = {
+        "found": found,
+        "candidates": candidates,
+        "max_depth": max_depth,
+        **stats,
+    }
     if found:
         result["element"] = dict(candidates[0])
         result["element"].pop("score", None)
     else:
-        result["error"] = f"no visible element matching {name!r}" + (
-            f" with role {role!r}" if role else ""
+        result["error"] = (
+            f"no visible element matching {name!r}"
+            + (f" with role {role!r}" if role else "")
+            + f"; searched to depth {max_depth} ({stats['scanned']} nodes) - "
+            "raise max_depth if the target sits deeper"
         )
     return result
 
@@ -422,7 +435,7 @@ def find(
     name: str,
     role: str | None = None,
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
     include_renderer: bool = True,
 ) -> dict:
@@ -479,7 +492,7 @@ def read_element(
     hwnd: int,
     name: str,
     role: str | None = None,
-    max_depth: int = 8,
+    max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
     include_renderer: bool = True,
     want_value: bool = False,
@@ -537,7 +550,7 @@ def value_of(
     name: str,
     role: str | None = None,
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
     include_renderer: bool = True,
 ) -> dict:
@@ -724,7 +737,7 @@ def act(
     role: str | None = None,
     value: str | None = None,
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
     include_renderer: bool = True,
 ) -> dict:
@@ -755,6 +768,8 @@ def act(
             + (f" with role {role!r}" if role else "")
             + f" in hwnd {hwnd}"
             + (f"; closest: {cands}" if cands else "")
+            + f"; searched to depth {max_depth} ({stats['scanned']} nodes) - "
+            "raise max_depth if the target sits deeper"
         )
     info, ctrl = dict(top[0][0]), top[0][1]
     info["patterns"] = patterns(ctrl)
