@@ -1444,7 +1444,7 @@ def find_element(
     role: str | None = None,
     title: str = "",
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
     max_nodes: int = 2000,
 ) -> str:
     """Find a UIA element by accessible name, optionally filtered by role.
@@ -1486,6 +1486,8 @@ def _element_or_raise(
         raise ToolError(
             f"no visible element matching {name!r} in {wtitle!r}"
             + (f"; closest: {cands}" if cands else "")
+            + f"; searched to depth {found.get('max_depth')} "
+            f"({found.get('scanned')} nodes) - raise max_depth if the target sits deeper"
         )
     return found["element"]
 
@@ -1628,7 +1630,7 @@ def pattern_element(
     action: str = "invoke",
     value: str | None = None,
     timeout: float = 0.0,
-    max_depth: int = 8,
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
 ) -> str:
     """Act on one element through its UIA pattern: no focus, no mouse, no z-order change.
 
@@ -2323,7 +2325,7 @@ def ui(
     depth: int = 3,
     text_only: bool = True,
     max_nodes: int = 0,
-    max_depth: int = 8,
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
     timeout: float = 0.0,
     button: str = "left",
     double: bool = False,
@@ -2350,6 +2352,9 @@ def ui(
       whether it matches, with a `warning` when the control accepted
       SetValue() and ignored it (Explorer's address bar does).
     max_nodes=0 uses 400 for tree and 2000 for find.
+    max_depth defaults to 12: WinUI 3 puts real controls (ComboBox items,
+    list rows) below 8 levels of ListView/ScrollViewer scaffolding, so 8
+    silently lost them. A miss reports the depth it searched.
     """
     action = (action or "").strip().lower()
     if action == "tree":
@@ -3045,7 +3050,7 @@ def expect(
     running: bool = True,
     timeout: float = 0.0,
     interval: float = 0.1,
-    max_depth: int = 8,
+    max_depth: int = uia_mod.DEFAULT_MAX_DEPTH,
     evidence: bool = True,
     raise_on_fail: bool = False,
 ) -> str:
@@ -3097,7 +3102,10 @@ def expect(
     timeout = max(0.0, min(float(timeout), 120.0))
     interval = max(0.02, min(float(interval), 1.0))
     threshold = max(0, min(int(threshold), 254))
-    max_depth = max(0, min(int(max_depth), 12))
+    # The cap used to be 12, which would silently clip a caller that asked for
+    # 14 to reach a WinUI item the default could not see (#40). 24 is a sanity
+    # bound, not a policy.
+    max_depth = max(0, min(int(max_depth), 24))
     started = time.monotonic()
     stats = {"polls": 0, "sleep_s": 0.0}
     wid: int | None = None
