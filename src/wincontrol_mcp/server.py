@@ -241,8 +241,13 @@ def _window_absent(msg: str) -> ValueError:
     return err
 
 
-def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
-    """Resolve hwnd/title (exactly one) to a live window and its current title."""
+def _resolve_window(hwnd: int | None, title: str, explain: bool = True) -> tuple[int, str]:
+    """Resolve hwnd/title (exactly one) to a live window and its current title.
+
+    ``explain`` adds the closest-match hint to the "not found" error. Polling
+    callers pass False: scoring every visible window on every poll is wasted
+    work, and the hint is only useful on the probe that gives up.
+    """
     needle = (title or "").strip()
     if hwnd is not None and needle:
         raise ValueError("pass either hwnd or title, not both")
@@ -254,12 +259,14 @@ def _resolve_window(hwnd: int | None, title: str) -> tuple[int, str]:
         return int(hwnd), window_title(hwnd)
     found = find_window(needle)
     if found is None:
-        cands = window_candidates(needle)
         hint = ""
-        if cands:
-            hint = "; closest: " + ", ".join(
-                f"{c['title']!r} (hwnd={c['hwnd']}, pid={c['pid']}, {c['state']})" for c in cands
-            )
+        if explain:
+            cands = window_candidates(needle)
+            if cands:
+                hint = "; closest: " + ", ".join(
+                    f"{c['title']!r} (hwnd={c['hwnd']}, pid={c['pid']}, {c['state']})"
+                    for c in cands
+                )
         raise _window_absent(f"no visible window matching {needle!r}{hint}; use window_list()")
     return found, window_title(found)
 
@@ -307,9 +314,13 @@ def _evidence_stamp(kind: str) -> str:
 
 
 def _evidence_base(path: str) -> str:
-    """Strip the suffix so a set's PNG and _uia.json group together."""
-    base = os.path.splitext(path)[0]
-    if base.endswith("_uia"):
+    """Strip the suffix so a set's PNG and JSON group together.
+
+    Only the JSON loses a trailing ``_uia``: doing it on both would also strip
+    a kind that happens to be named ``uia`` (``<stamp>_uia.png``).
+    """
+    base, ext = os.path.splitext(path)
+    if ext.lower() == ".json" and base.endswith("_uia"):
         base = base[: -len("_uia")]
     return base
 
@@ -2416,9 +2427,21 @@ def wait(
 
 _EXPECT_KINDS = ("window", "element", "region", "process")
 _EXPECT_WINDOW_STATES = {"visible", "exists", "normal", "maximized", "minimized"}
-# tasklist is cheap but not free: retry an unreadable enumeration a few times
-# so a transient failure does not instantly turn into an undecidable verdict.
-_PROCESS_ENUM_ATTEMPTS = 3
+# One policy for every probe that cannot decide: retry a few times (a lookup
+# can fail transiently) and then say so. Spinning for the caller's whole
+# timeout would both hide the infrastructure error and waste the window.
+_PROBE_ATTEMPTS = 3
+
+
+def _poll_sleep(interval: float, deadline: float) -> None:
+    """Sleep between polls without overshooting the caller's timeout.
+
+    A plain sleep(interval) lets timeout=0.1 with interval=1.0 run for a full
+    second, so the reported elapsed_s no longer matches the requested bound.
+    """
+    remaining = deadline - time.monotonic()
+    if remaining > 0:
+        time.sleep(min(interval, remaining))
 
 
 def _window_actual(hwnd: int | None, title: str) -> dict:
@@ -2511,22 +2534,30 @@ def _expect_window(
     false negative a post-action assertion must not produce.
     """
     deadline = time.monotonic() + max(0.0, timeout)
+    blind = 0
     while True:
         actual = _window_actual(hwnd, title)
         ok = _window_ok(actual, exists, state, title_contains)
+        if actual.get("decidable") is False:
+            blind += 1
+            if blind >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
+                return False, actual
+            _poll_sleep(interval, deadline)
+            continue
+        blind = 0
         if ok or time.monotonic() >= deadline:
             return ok, actual
-        time.sleep(interval)
+        _poll_sleep(interval, deadline)
 
 
-def _probe_window(hwnd: int | None, title: str) -> dict:
+def _probe_window(hwnd: int | None, title: str, explain: bool = False) -> dict:
     """Resolve a window for element assertions without raising.
 
     ``present``: True (with hwnd/title), False (window is gone), None (the
     lookup itself failed). Callers must not treat None as "gone".
     """
     try:
-        wid, wtitle = _resolve_window(hwnd, title)
+        wid, wtitle = _resolve_window(hwnd, title, explain=explain)
         return {"present": True, "hwnd": int(wid), "title": wtitle}
     except ValueError as exc:
         if getattr(exc, "absent", False):
@@ -2561,31 +2592,51 @@ def _expect_element(
     want_value = value is not None or value_contains is not None
     deadline = time.monotonic() + max(0.0, timeout)
     wid: int | None = None
+    blind = 0
     while True:
         probe = _probe_window(hwnd, title)
         if probe["present"] is None:
-            actual = {
-                "found": None,
-                "decidable": False,
-                "hwnd": probe.get("hwnd"),
-                "error": probe.get("error"),
-                "candidates": [],
-            }
-            return False, actual, None
+            # Probe failed: retry a bounded number of times, then report
+            # "undecidable" - same policy as window/process, never a guess.
+            blind += 1
+            if blind >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
+                actual = {
+                    "found": None,
+                    "decidable": False,
+                    "hwnd": probe.get("hwnd"),
+                    "error": probe.get("error"),
+                    "candidates": [],
+                }
+                return False, actual, None
+            _poll_sleep(interval, deadline)
+            continue
+        blind = 0
         if probe["present"] is False:
             # Window absent => element absent (decidable).
-            actual = {
-                "found": False,
-                "decidable": True,
-                "hwnd": hwnd,
-                "window": "",
-                "candidates": [],
-                "note": "target window not found",
-            }
-            ok = False == bool(exists)
-            if ok or time.monotonic() >= deadline:
-                return ok, actual, None
-            time.sleep(interval)
+            if False == bool(exists):
+                actual = {
+                    "found": False,
+                    "decidable": True,
+                    "hwnd": hwnd,
+                    "window": "",
+                    "candidates": [],
+                    "note": "target window not found",
+                }
+                return True, actual, None
+            if time.monotonic() >= deadline:
+                # Pay for the closest-match hint only on the probe that gives up.
+                final = _probe_window(hwnd, title, explain=True)
+                actual = {
+                    "found": False,
+                    "decidable": True,
+                    "hwnd": hwnd,
+                    "window": "",
+                    "candidates": [],
+                    "note": final.get("reason") or probe.get("reason")
+                    or "target window not found",
+                }
+                return False, actual, None
+            _poll_sleep(interval, deadline)
             continue
         wid, wtitle = int(probe["hwnd"]), probe["title"]
         try:
@@ -2630,7 +2681,7 @@ def _expect_element(
             return True, actual, wid
         if ok or time.monotonic() >= deadline:
             return ok, actual, wid
-        time.sleep(interval)
+        _poll_sleep(interval, deadline)
 
 
 def _expect_region(
@@ -2686,9 +2737,12 @@ def _expect_region(
         current = "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode("ascii")
         try:
             diff = vision_mod.diff(baseline, current, threshold=threshold)
-        except Exception as exc:
-            actual["diff_error"] = f"{type(exc).__name__}: {exc}"
-            return False, actual, img
+        except (ValueError, OSError) as exc:
+            # An unusable baseline is a bad input, not evidence about the
+            # screen: returning ok=false would read as "the region changed".
+            raise ValueError(
+                f"expect(region): baseline is unusable ({type(exc).__name__}: {exc})"
+            ) from exc
         actual.update(
             {
                 "changed_ratio": diff["changed_ratio"],
@@ -2792,14 +2846,14 @@ def _expect_process(
             # Enumeration unavailable: report "undecidable", never a guess.
             # Retry a few times (tasklist can fail transiently) but do not
             # burn a long timeout spawning a process every interval.
-            if attempts >= _PROCESS_ENUM_ATTEMPTS or time.monotonic() >= deadline:
+            if attempts >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
                 return False, actual
-            time.sleep(interval)
+            _poll_sleep(interval, deadline)
             continue
         ok = found == bool(running)
         if ok or time.monotonic() >= deadline:
             return ok, actual
-        time.sleep(interval)
+        _poll_sleep(interval, deadline)
 
 
 @server.tool()
@@ -2849,11 +2903,14 @@ def expect(
     element value, process running), not just until the window appears. For
     kind="element" the target window is resolved on every poll, so a dialog
     that has not opened yet is waited for rather than reported as absent.
-    When the probe itself fails (window lookup throws, tasklist unreadable)
-    the result is ok=false with actual.decidable=false - "could not look" is
-    never reported as "is not there".
+    When the probe itself fails (window lookup throws, UIA read throws,
+    tasklist unreadable) the result is ok=false with actual.decidable=false -
+    "could not look" is never reported as "is not there". Those probes retry
+    a few times (interval-spaced, max 3) and then return, so a broken probe
+    does not burn the whole timeout.
     Invalid arguments (geometry outside the desktop, missing criterion, both
-    hwnd and title) raise a ToolError on purpose: ok=false must only ever mean
+    hwnd and title, neither hwnd nor title for window/element, unreadable
+    baseline) raise a ToolError on purpose: ok=false must only ever mean
     "the UI is not in the expected state" or "the probe could not decide".
     """
     kind = (kind or "").strip().lower()
@@ -2861,6 +2918,9 @@ def expect(
         raise ValueError(f"kind must be one of {list(_EXPECT_KINDS)}, got {kind!r}")
     if hwnd is not None and (title or "").strip():
         raise ValueError("pass either hwnd or title, not both")
+    if kind in ("window", "element") and hwnd is None and not (title or "").strip():
+        # Missing target is a caller mistake, not an undecidable probe.
+        raise ValueError(f"expect({kind}) needs hwnd or title")
     if kind == "window":
         state = (state or "visible").strip().lower()
         if state not in _EXPECT_WINDOW_STATES:

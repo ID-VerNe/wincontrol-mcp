@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from pathlib import Path
 
 import pytest
@@ -187,7 +188,7 @@ def _element_reader(monkeypatch, reads):
         state["n"] += 1
         return reads[index]
 
-    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (42, "Downloads"))
+    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title, explain=True: (42, "Downloads"))
     monkeypatch.setattr(server.uia_mod, "read_element", fake_read)
     return state
 
@@ -301,7 +302,7 @@ def test_expect_element_missing_window_is_a_failed_assertion(monkeypatch):
     monkeypatch.setattr(
         server,
         "_resolve_window",
-        lambda hwnd, title: (_ for _ in ()).throw(ValueError("no window")),
+        lambda hwnd, title, explain=True: (_ for _ in ()).throw(ValueError("no window")),
     )
     payload = _payload(server.expect("element", hwnd=42, name="New folder", evidence=False))
     assert payload["ok"] is False
@@ -358,19 +359,34 @@ def test_expect_region_changed(monkeypatch, tmp_path):
     assert payload["ok"] is False
 
 
-def test_expect_region_corrupt_baseline_reports_diff_error(monkeypatch, tmp_path):
+def test_expect_region_corrupt_baseline_is_a_parameter_error(monkeypatch, tmp_path):
+    # "Cannot compare" must not be reported as "the region changed": a bad
+    # baseline is a caller mistake, so it raises instead of returning ok=false.
     bad = tmp_path / "bad.png"
     bad.write_bytes(b"not a png")
     monkeypatch.setattr(
         server.ImageGrab, "grab", lambda *a, **k: Image.new("RGB", (10, 8), "red")
     )
-    payload = _payload(
+    with pytest.raises(ToolError, match="baseline is unusable"):
         server.expect(
             "region", x=0, y=0, width=10, height=8, baseline=str(bad), evidence=False
         )
+
+
+def test_expect_region_missing_baseline_path_is_a_parameter_error(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        server.ImageGrab, "grab", lambda *a, **k: Image.new("RGB", (10, 8), "red")
     )
-    assert payload["ok"] is False
-    assert "diff_error" in payload["actual"]
+    with pytest.raises(ToolError, match="baseline is unusable"):
+        server.expect(
+            "region",
+            x=0,
+            y=0,
+            width=10,
+            height=8,
+            baseline=str(tmp_path / "no-such-baseline.png"),
+            evidence=False,
+        )
 
 
 @pytest.mark.parametrize("width,height", [(0, 8), (10, 0), (-5, 8), (10, -8)])
@@ -542,7 +558,7 @@ def test_expect_element_waits_for_window_to_appear(monkeypatch):
     # the dialog that is about to open").
     calls = {"n": 0}
 
-    def fake_resolve(hwnd, title):
+    def fake_resolve(hwnd, title, explain=True):
         calls["n"] += 1
         if calls["n"] < 3:
             err = ValueError(f"no visible window matching {title!r}")
@@ -570,7 +586,7 @@ def test_expect_element_absent_window_still_honors_timeout(monkeypatch):
     err = ValueError("no visible window matching 'Dialog'")
     err.absent = True
     monkeypatch.setattr(
-        server, "_resolve_window", lambda hwnd, title: (_ for _ in ()).throw(err)
+        server, "_resolve_window", lambda hwnd, title, explain=True: (_ for _ in ()).throw(err)
     )
     payload = _payload(
         server.expect(
@@ -586,7 +602,7 @@ def test_expect_element_absent_window_satisfies_exists_false(monkeypatch):
     err = ValueError("no visible window matching 'Dialog'")
     err.absent = True
     monkeypatch.setattr(
-        server, "_resolve_window", lambda hwnd, title: (_ for _ in ()).throw(err)
+        server, "_resolve_window", lambda hwnd, title, explain=True: (_ for _ in ()).throw(err)
     )
     payload = _payload(
         server.expect(
@@ -603,7 +619,7 @@ def test_expect_element_lookup_failure_is_undecidable(monkeypatch):
     monkeypatch.setattr(
         server,
         "_resolve_window",
-        lambda hwnd, title: (_ for _ in ()).throw(RuntimeError("com broke")),
+        lambda hwnd, title, explain=True: (_ for _ in ()).throw(RuntimeError("com broke")),
     )
     payload = _payload(
         server.expect("element", title="Dialog", name="OK", exists=False, evidence=False)
@@ -614,7 +630,7 @@ def test_expect_element_lookup_failure_is_undecidable(monkeypatch):
 
 
 def test_expect_element_uia_failure_is_undecidable(monkeypatch):
-    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (42, "Downloads"))
+    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title, explain=True: (42, "Downloads"))
     monkeypatch.setattr(
         server.uia_mod,
         "read_element",
@@ -667,7 +683,7 @@ def test_expect_process_enumeration_retries_then_gives_up(monkeypatch):
     assert payload["ok"] is False
     assert payload["actual"]["decidable"] is False
     # Bounded retries: a broken enumeration must not spawn tasklist for 30s.
-    assert calls["n"] == server._PROCESS_ENUM_ATTEMPTS
+    assert calls["n"] == server._PROBE_ATTEMPTS
     assert payload["elapsed_s"] < 1
 
 
@@ -719,3 +735,105 @@ def test_list_processes_parses_csv_rows(monkeypatch):
         {"pid": 1234, "name": "explorer.exe"},
         {"pid": 567, "name": "notepad.exe"},
     ]
+
+
+def test_expect_window_undecidable_retries_are_bounded(monkeypatch):
+    # Same policy as element/process: retry a few times, then say "cannot
+    # decide" instead of burning the caller's whole timeout.
+    calls = {"n": 0}
+
+    def boom(title):
+        calls["n"] += 1
+        raise RuntimeError("enum failed")
+
+    monkeypatch.setattr(server, "find_window", boom)
+    payload = _payload(
+        server.expect(
+            "window", title="Nope", exists=False, timeout=5, interval=0.05, evidence=False
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert calls["n"] == server._PROBE_ATTEMPTS
+    assert payload["elapsed_s"] < 1
+
+
+def test_expect_element_undecidable_retries_are_bounded(monkeypatch):
+    calls = {"n": 0}
+
+    def boom(hwnd, title, explain=True):
+        calls["n"] += 1
+        raise RuntimeError("com broke")
+
+    monkeypatch.setattr(server, "_resolve_window", boom)
+    payload = _payload(
+        server.expect(
+            "element", title="Nope", name="OK", exists=False, timeout=5, interval=0.05,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert calls["n"] == server._PROBE_ATTEMPTS
+    assert payload["elapsed_s"] < 1
+
+
+def test_expect_element_absent_window_note_keeps_closest_candidates(monkeypatch):
+    # The polling probes must not score candidates every tick (the expensive
+    # part), but the probe that gives up still reports the closest matches.
+    monkeypatch.setattr(server, "find_window", lambda title: None)
+    calls = {"n": 0}
+
+    def fake_candidates(needle):
+        calls["n"] += 1
+        return [{"title": "Downloads", "hwnd": 42, "pid": 100, "state": "normal"}]
+
+    monkeypatch.setattr(server, "window_candidates", fake_candidates)
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.4, interval=0.02, evidence=False
+        )
+    )
+    assert payload["ok"] is False
+    assert "closest" in payload["actual"]["note"]
+    assert "Downloads" in payload["actual"]["note"]
+    assert calls["n"] == 1
+
+
+@pytest.mark.parametrize("kind", ["window", "element"])
+def test_expect_missing_target_is_a_parameter_error(kind):
+    with pytest.raises(ToolError, match="needs hwnd or title"):
+        server.expect(kind, name="OK", evidence=False)
+
+
+def test_evidence_base_groups_future_uia_kind(tmp_path):
+    png = server._evidence_base(str(tmp_path / "20261214_140500_100_uia.png"))
+    jsn = server._evidence_base(str(tmp_path / "20261214_140500_100_uia_uia.json"))
+    assert png == jsn == str(tmp_path / "20261214_140500_100_uia")
+
+
+def test_poll_sleep_never_exceeds_deadline():
+    start = time.monotonic()
+    server._poll_sleep(1.0, start + 0.05)
+    assert time.monotonic() - start < 0.3
+    # Deadline already passed: no sleep at all.
+    start = time.monotonic()
+    server._poll_sleep(1.0, start - 1)
+    assert time.monotonic() - start < 0.05
+
+
+def test_expect_polling_does_not_overshoot_timeout(monkeypatch):
+    # timeout=0.1 with interval=1.0 must not run for a full second: the
+    # reported elapsed_s has to stay inside the requested bound.
+    err = ValueError("no visible window matching 'Dialog'")
+    err.absent = True
+    monkeypatch.setattr(
+        server, "_resolve_window", lambda hwnd, title, explain=True: (_ for _ in ()).throw(err)
+    )
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.1, interval=1.0, evidence=False
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["elapsed_s"] < 0.3

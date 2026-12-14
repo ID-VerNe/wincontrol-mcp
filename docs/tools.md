@@ -123,12 +123,13 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 | `process` | `pid` 或 `process` | 按 `tasklist` 的 image name 判断 `running`；`process="explorer"` 自动补 `.exe` |
 
 - `timeout>0` 时 `window` / `element` / `process` 轮询到**完整谓词**成立或超时，而不是"窗口一出现就返回"：`state`/`title_contains`/`value`/`running` 每轮重新判定。`region` 不轮询。`window` 的 `exists=False` 会等窗口消失，`element` 的 `exists=False` 会等控件消失。
-- `element` **每轮重新解析目标窗口**，所以对话框还没弹出时会一直等到它出现（`timeout` 生效），不会一上来就判失败；窗口确实不存在时按"控件不存在"处理（`exists=False` 立刻成立）。`title` 要能唯一匹配，匹配不到时 `actual.note` 说明是目标窗口未找到。
-- 探针本身失败（窗口枚举/UIA 抛错、`tasklist` 不可读）时结果顶层 `decidable=false`，`actual.error` / `actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"不存在"**，`exists=False` / `running=False` 一律不成立，不要按"已关闭/已退出"处理。`process` 的不可判定会重试 3 次再返回，不会把整个 timeout 耗在拉起 `tasklist` 上。
-- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 **组**证据（`WINCONTROL_EVIDENCE_KEEP` 可调，坏值回落默认），超出按 mtime + 文件名淘汰最旧的整组，PNG 与它的 `_uia.json` 不会被拆散。
+- `element` **每轮重新解析目标窗口**，所以对话框还没弹出时会一直等到它出现（`timeout` 生效），不会一上来就判失败；窗口确实不存在时按"控件不存在"处理（`exists=False` 立刻成立），放弃时 `actual.note` 里带最近似候选（`closest: ...`），轮询途中不反复打分。
+- 探针本身失败（窗口枚举/UIA 抛错、`tasklist` 不可读）时结果顶层 `decidable=false`，`actual.error` / `actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"不存在"**，`exists=False` / `running=False` 一律不成立，不要按"已关闭/已退出"处理。三类 kind 用同一策略：重试 3 次（`interval` 间隔）后仍不可判定就返回，不会把整个 `timeout` 耗在反复探测上。
+- `baseline` 读不了（路径写错、文件损坏、尺寸不一致）属于输入问题，直接 `ToolError`，不会伪装成 `ok=false`——否则 agent 会把"比对不了"读成"画面变了"。
+- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 **组**证据（`WINCONTROL_EVIDENCE_KEEP` 可调，坏值回落默认），超出按 mtime + 文件名淘汰最旧的整组，PNG 与它的 `_uia.json` 不会被拆散。升级前留下的旧证据可能按不同 stamp 分组，只影响淘汰顺序，不影响正确性。
 - `WINCONTROL_DRY_RUN=1` 下不写证据（整条路径只读）。
 - `raise_on_fail=True` 把失败变成 `ToolError`，内容仍是上面的 JSON；默认返回 `ok=false`，让 agent 自己分支或重试。
-- **参数错误与断言失败严格分开**：`ok=false` 只表示"UI 不在期望状态"或"探针无法判定"。`width/height ≤ 0`、bbox 超出虚拟桌面、`region` 既无 `fingerprint` 也无 `baseline`、`fingerprint` 与 `baseline` 同时给（精确比对与变化比对不可能同时成立）、`hwnd` 与 `title` 同时传 → 直接 `ToolError`，不会被伪装成一个断言失败。
+- **参数错误与断言失败严格分开**：`ok=false` 只表示"UI 不在期望状态"或"探针无法判定"。`width/height ≤ 0`、bbox 超出虚拟桌面、`region` 既无 `fingerprint` 也无 `baseline`、`fingerprint` 与 `baseline` 同时给（精确比对与变化比对不可能同时成立）、`baseline` 不可读/尺寸不一致、`window`/`element` 不传 `hwnd`/`title`、`hwnd` 与 `title` 同时传 → 直接 `ToolError`，不会被伪装成一个断言失败。
 
 ## UI Automation
 
