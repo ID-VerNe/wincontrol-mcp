@@ -169,13 +169,15 @@ def focus_target(hwnd: int) -> dict:
     window - otherwise the text would land in a window the caller never named.
     """
     tid = int(user32.GetWindowThreadProcessId(wintypes.HWND(int(hwnd)), None) or 0)
+    reason = "no-focus"
     if tid:
         info = GUITHREADINFO(cbSize=ctypes.sizeof(GUITHREADINFO))
         if user32.GetGUIThreadInfo(tid, ctypes.byref(info)) and info.hwndFocus:
             focus = int(info.hwndFocus)
             if _root(focus) == _root(hwnd):
                 return {"hwnd": focus, "target": "focus"}
-    return {"hwnd": int(hwnd), "target": "window"}
+            reason = "focus-elsewhere"
+    return {"hwnd": int(hwnd), "target": "window", "reason": reason}
 
 
 def _token_plan(token: str) -> tuple[str, str | int]:
@@ -226,12 +228,16 @@ def key(hwnd: int, tokens: list[str]) -> dict:
     """
     target = focus_target(hwnd)
     hwnd_target = wintypes.HWND(target["hwnd"])
+    # Counters track messages the target actually accepted; refused ones only
+    # show up in "failed", so "posted 3 chars" cannot hide a full rejection.
     stats = {"chars": 0, "keydowns": 0, "keyups": 0, "failed": 0}
     keys: list[str] = []
 
-    def post(msg: int, wparam: int, lparam: int) -> None:
-        if not user32.PostMessageW(hwnd_target, msg, wparam, lparam):
-            stats["failed"] += 1
+    def post(msg: int, wparam: int, lparam: int) -> bool:
+        if user32.PostMessageW(hwnd_target, msg, wparam, lparam):
+            return True
+        stats["failed"] += 1
+        return False
 
     for raw in tokens:
         token = str(raw).strip()
@@ -240,20 +246,24 @@ def key(hwnd: int, tokens: list[str]) -> dict:
         kind, value = _token_plan(token)
         if kind == "text":
             for unit in unicode_units(str(value)):
-                post(WM_CHAR, unit, 1)
-                stats["chars"] += 1
+                if post(WM_CHAR, unit, 1):
+                    stats["chars"] += 1
             continue
         vk = int(value)
         scan = int(user32.MapVirtualKeyW(vk, 0) or 0) & 0xFF
-        post(WM_KEYDOWN, vk, 1 | (scan << 16))
-        stats["keydowns"] += 1
-        post(WM_KEYUP, vk, 0xC0000001 | (scan << 16))
-        stats["keyups"] += 1
+        if post(WM_KEYDOWN, vk, 1 | (scan << 16)):
+            stats["keydowns"] += 1
+        if post(WM_KEYUP, vk, 0xC0000001 | (scan << 16)):
+            stats["keyups"] += 1
         keys.append(token.lower())
     result = {"target": target["target"], "hwnd": target["hwnd"], "keys": keys, **stats}
     if target["target"] == "window":
+        where = (
+            "keyboard focus belongs to another top-level window of this thread"
+            if target.get("reason") == "focus-elsewhere"
+            else "no focused control in this window's thread"
+        )
         result["warning"] = (
-            "no focused control in this window's thread; posted to the frame - "
-            "many controls ignore posted keyboard messages"
+            f"{where}; posted to the frame - many controls ignore posted keyboard messages"
         )
     return result

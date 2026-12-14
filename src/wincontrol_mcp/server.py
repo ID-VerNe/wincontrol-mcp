@@ -847,7 +847,12 @@ def bg_key(title: str, tokens: list[str], hwnd: int | None = None) -> str:
             **masked,
         },
     )
-    sent = " + ".join(result["keys"]) or f"{result['chars']} chars"
+    if result["keydowns"] or result["keyups"]:
+        sent = " + ".join(result["keys"])
+    elif result["chars"]:
+        sent = f"{result['chars']} chars"
+    else:
+        sent = "nothing"
     text = (
         f"posted {sent} to {result['target']} {result['hwnd']} of {wtitle!r}; "
         "no foreground, no cursor, no SendInput"

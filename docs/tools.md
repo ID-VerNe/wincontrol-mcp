@@ -244,10 +244,10 @@ background(action, title?, hwnd?, x?, y?, button="left",
 
 `key` 的定位是补上 UIA 模式操作缺的那一步"提交"：`ui(action="set_value")` 写进重命名框/地址栏后，`background(action="key", keys="enter")` 提交。目标控件按 `GetGUIThreadInfo` 取，**只接受与目标同属一个顶层窗口的焦点控件**（同一 UI 线程常挂多个顶层窗口，否则文本会打进调用方没指定的那个窗口）；取不到焦点控件时退回窗口本身，返回里带 `warning`——这时很多控件会忽略 posted 消息，不要假定成功。
 
-限制（都实测过）：
+限制：
 
 - 键名只发 `WM_KEYDOWN`/`WM_KEYUP`，字符依赖目标消息循环的 `TranslateMessage`；没有翻译循环的窗口（部分 Electron、自绘控件）会**静默无效**。
-- 所有 `PostMessageW` 返回值都检查，被拒绝的条数在结果文本里报 `failed`。
+- 所有 `PostMessageW` 返回值都检查：`chars`/`keydowns`/`keyups` 只统计**目标接受**的消息，被拒绝的条数在结果文本里报 `refused`（审计字段名 `failed`）；全被拒绝时结果以 `posted nothing` 开头，不要当成功。
 - 不支持修饰键组合（posted 消息不带键盘状态）与 IME。
 - Explorer 内联重命名的端到端提交**尚未真机验证**（要先真实新建/改名一个文件夹）。
 

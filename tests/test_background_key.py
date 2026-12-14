@@ -60,14 +60,18 @@ def test_focus_target_prefers_the_focused_child(recorder):
 
 def test_focus_target_falls_back_when_no_focus(monkeypatch):
     monkeypatch.setattr(bg_mod, "user32", _Recorder(focus_hwnd=None))
-    assert bg_mod.focus_target(42) == {"hwnd": 42, "target": "window"}
+    assert bg_mod.focus_target(42) == {
+        "hwnd": 42, "target": "window", "reason": "no-focus",
+    }
 
 
 def test_focus_target_ignores_focus_from_another_top_level_window(monkeypatch):
     # One UI thread often owns several top-level windows: typing into whichever
     # happens to have focus would hit a window the caller never named.
     monkeypatch.setattr(bg_mod, "user32", _Recorder(roots={777: 999, 42: 42}))
-    assert bg_mod.focus_target(42) == {"hwnd": 42, "target": "window"}
+    assert bg_mod.focus_target(42) == {
+        "hwnd": 42, "target": "window", "reason": "focus-elsewhere",
+    }
 
 
 def test_key_posts_one_char_per_utf16_unit(recorder):
@@ -85,7 +89,8 @@ def test_key_splits_surrogate_pairs(recorder):
 
 
 def test_key_treats_unknown_words_and_plus_as_text(recorder):
-    # Same rule as keys(action="send"): not a key name => literal text.
+    # Not a key name => literal text. A bare "+" types here (keys(action="send")
+    # raises "empty key combo"); a single printable char is text by definition.
     bg_mod.key(42, ["hello", "+"])
     assert [c[1] for c in recorder.calls] == [WM_CHAR] * 6
 
@@ -111,18 +116,28 @@ def test_key_rejects_modifier_combos(recorder):
 
 
 def test_key_reports_refused_posts(monkeypatch):
+    # Refused messages must not be counted as delivered, or the tool could
+    # claim "posted 2 chars" while the target dropped both.
     rec = _Recorder(refuse=True)
     monkeypatch.setattr(bg_mod, "user32", rec)
     result = bg_mod.key(42, ["text:hi"])
     assert result["failed"] == 2
-    assert result["chars"] == 2
+    assert result["chars"] == 0
 
 
 def test_key_warns_when_posting_to_the_frame(monkeypatch):
     monkeypatch.setattr(bg_mod, "user32", _Recorder(focus_hwnd=None))
     result = bg_mod.key(42, ["enter"])
     assert result["target"] == "window"
+    assert "no focused control" in result["warning"]
     assert "posted to the frame" in result["warning"]
+
+
+def test_key_says_when_focus_belongs_to_another_window(monkeypatch):
+    monkeypatch.setattr(bg_mod, "user32", _Recorder(roots={777: 999, 42: 42}))
+    result = bg_mod.key(42, ["enter"])
+    assert result["target"] == "window"
+    assert "another top-level window" in result["warning"]
 
 
 def test_plan_masks_text_and_keeps_key_names():
