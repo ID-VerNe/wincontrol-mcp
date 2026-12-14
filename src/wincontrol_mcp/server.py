@@ -2439,8 +2439,10 @@ def _poll_sleep(interval: float, deadline: float) -> float:
     A plain sleep(interval) lets timeout=0.1 with interval=1.0 run for a full
     second, so the reported elapsed_s no longer matches the requested bound.
 
-    Returns the seconds actually slept so ``expect()`` can report sleep_s
-    apart from probe_s: timeout bounds the polling window, not one probe.
+    Returns the requested sleep length, clamped to the remaining deadline; it
+    is not wall-clock time (a timer can wake late, and sleep_s would then
+    under-count, with the overshoot landing in probe_s). Keeping it apart from
+    probe time is the point: timeout bounds the polling window, not one probe.
     """
     remaining = deadline - time.monotonic()
     if remaining <= 0:
@@ -3003,9 +3005,11 @@ def expect(
     Returns {ok, kind, expected, actual, elapsed_s, probe_s, sleep_s, polls};
     on failure it also writes a screenshot + UIA snapshot under var/evidence/
     and adds their paths. probe_s is time spent looking, sleep_s is time spent
-    waiting between polls, so elapsed_s ~= probe_s + sleep_s; timeout bounds
-    the polling window, not a single probe (a UIA scan or tasklist call can
-    outlast it). Evidence collection is excluded from all three numbers.
+    waiting between polls, polls is the number of poll rounds, so
+    elapsed_s ~= probe_s + sleep_s; timeout bounds the polling window, not a
+    single probe (a UIA scan or tasklist call can outlast it). All timing
+    covers the decision only: evidence collection happens afterwards and is
+    not part of these fields.
     raise_on_fail=True turns a failed assertion into a ToolError instead.
 
     timeout>0 polls until the whole predicate holds (window state/title,

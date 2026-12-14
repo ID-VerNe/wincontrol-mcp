@@ -915,14 +915,59 @@ def test_expect_element_giveup_probe_failure_is_undecidable(monkeypatch):
     assert "com broke" in payload["actual"]["error"]
 
 
+def test_expect_element_giveup_probe_window_but_read_fails(monkeypatch):
+    # present=True on the give-up probe, but the UIA read itself fails: the
+    # note must say the read failed, and the result stays undecidable.
+    _absent_until_explain(monkeypatch, (42, "Dialog"))
+    monkeypatch.setattr(
+        server.uia_mod,
+        "read_element",
+        lambda *a, **k: (_ for _ in ()).throw(RuntimeError("uia died")),
+    )
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.05, interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert "element read failed" in payload["actual"]["note"]
+    assert "uia died" in payload["actual"]["error"]
+
+
+def test_expect_element_uia_failure_does_not_retry(monkeypatch):
+    # A failed UIA read is not a transient window lookup: fail fast, one read.
+    monkeypatch.setattr(
+        server, "_resolve_window", lambda hwnd, title, explain=True: (42, "Downloads")
+    )
+    reads = {"n": 0}
+
+    def boom(*args, **kwargs):
+        reads["n"] += 1
+        raise RuntimeError("uia died")
+
+    monkeypatch.setattr(server.uia_mod, "read_element", boom)
+    payload = _payload(
+        server.expect(
+            "element", hwnd=42, name="OK", timeout=5, interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert reads["n"] == 1
+    assert payload["elapsed_s"] < 1
+
+
 # --- issue #29: timeout bounds polling, not a one-probe budget ---
 
 
-def test_poll_sleep_returns_the_seconds_it_slept():
+def test_poll_sleep_returns_the_requested_sleep():
     start = time.monotonic()
     slept = server._poll_sleep(0.05, start + 1)
-    assert 0.03 <= slept <= 0.2
-    assert abs((time.monotonic() - start) - slept) < 0.05
+    assert slept == pytest.approx(0.05)
+    assert time.monotonic() - start >= 0.04
     assert server._poll_sleep(1.0, time.monotonic() - 1) == 0.0
 
 
