@@ -811,12 +811,12 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
 def bg_key(title: str, tokens: list[str], hwnd: int | None = None) -> str:
     """Post keyboard messages into a window's focused control (background).
 
-    Unlike keys(), nothing is injected through SendInput: WM_KEYDOWN/WM_CHAR/
-    WM_KEYUP go to the control that owns keyboard focus in the target's UI
-    thread (Explorer's inline rename, a dialog's edit box), so the window is
-    never activated. Same reach as the rest of background(): conventional
-    Win32 controls yes, UWP/XAML and Chromium/Electron often ignore posted
-    input.
+    Unlike keys(), nothing is injected through SendInput: WM_CHAR (text) and
+    WM_KEYDOWN/WM_KEYUP (key names) go to the control that owns keyboard focus
+    in the target's UI thread and belongs to the same top-level window
+    (Explorer's inline rename, a dialog's edit box), so the window is never
+    activated. Same reach as the rest of background(): conventional Win32
+    controls yes, UWP/XAML and Chromium/Electron often ignore posted input.
 
     tokens: "text:..." for literal text, one printable char, or a key name
     (enter/tab/esc/up/.../f1-f24). Modifier combos are rejected - posted
@@ -824,12 +824,16 @@ def bg_key(title: str, tokens: list[str], hwnd: int | None = None) -> str:
     """
     wid, wtitle = _resolve_window(hwnd, title)
     _ensure_injectable(wid)
+    # Validate and classify before any side effect, so a combo is rejected the
+    # same way (and the same message content) in dry run and for real.
+    planned = background_mod.plan(tokens)
+    masked = _text_payload(planned["text"]) if planned["text"] else {}
     if _dry_run_enabled():
-        return _dry_run_result("bg_key", title=wtitle, hwnd=wid, tokens=tokens)
+        return _dry_run_result(
+            "bg_key", title=wtitle, hwnd=wid, keys=planned["keys"],
+            tokens=len(tokens), **masked,
+        )
     result = background_mod.key(wid, tokens)
-    typed = "".join(
-        token[5:] for token in tokens if str(token).lower().startswith("text:")
-    )
     _audit(
         "bg_key",
         {
@@ -839,14 +843,20 @@ def bg_key(title: str, tokens: list[str], hwnd: int | None = None) -> str:
             "posted_to": result["hwnd"],
             "keys": result["keys"],
             "chars": result["chars"],
-            **(_text_payload(typed) if typed else {}),
+            "failed": result["failed"],
+            **masked,
         },
     )
     sent = " + ".join(result["keys"]) or f"{result['chars']} chars"
-    return (
+    text = (
         f"posted {sent} to {result['target']} {result['hwnd']} of {wtitle!r}; "
         "no foreground, no cursor, no SendInput"
     )
+    if result.get("warning"):
+        text += f"; warning: {result['warning']}"
+    if result["failed"]:
+        text += f"; {result['failed']} messages were refused by the target"
+    return text
 
 
 @safe

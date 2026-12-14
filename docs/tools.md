@@ -242,10 +242,17 @@ background(action, title?, hwnd?, x?, y?, button="left",
 
 物理光标不动、窗口不聚焦。传统 Win32 可靠；Chromium/Electron、自绘控件通常忽略。
 
-`key` 的典型用法是补上 UIA 模式操作缺的那一步"提交"：`ui(action="set_value")` 写进重命名框/地址栏后，`background(action="key", keys="enter")` 提交。Explorer 的内联重命名焦点控件在 Explorer 自己的 UI 线程里，所以 `GetGUIThreadInfo` 能找到那个 Edit 并直接把消息投给它；找不到焦点控件时退回窗口本身。
+`key` 的定位是补上 UIA 模式操作缺的那一步"提交"：`ui(action="set_value")` 写进重命名框/地址栏后，`background(action="key", keys="enter")` 提交。目标控件按 `GetGUIThreadInfo` 取，**只接受与目标同属一个顶层窗口的焦点控件**（同一 UI 线程常挂多个顶层窗口，否则文本会打进调用方没指定的那个窗口）；取不到焦点控件时退回窗口本身，返回里带 `warning`——这时很多控件会忽略 posted 消息，不要假定成功。
+
+限制（都实测过）：
+
+- 键名只发 `WM_KEYDOWN`/`WM_KEYUP`，字符依赖目标消息循环的 `TranslateMessage`；没有翻译循环的窗口（部分 Electron、自绘控件）会**静默无效**。
+- 所有 `PostMessageW` 返回值都检查，被拒绝的条数在结果文本里报 `failed`。
+- 不支持修饰键组合（posted 消息不带键盘状态）与 IME。
+- Explorer 内联重命名的端到端提交**尚未真机验证**（要先真实新建/改名一个文件夹）。
 
 ```text
-# 后台提交内联重命名（不抢前台）
+# 后台提交内联重命名（示例；先在临时目录验证过再用在真实文件上）
 ui(action="set_value", hwnd=..., name="新建文件夹", value="2026-12-14 20:30")
 background(action="key", hwnd=..., keys="enter")
 ```

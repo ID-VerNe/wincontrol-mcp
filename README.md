@@ -163,7 +163,7 @@ python wincontrol_cli.py dexter "Click the CLICK ME button." --window "<title>"
 1. **UIPI / 完整性级别**：普通权限进程（默认 `medium`）无法向管理员/高完整性窗口注入输入。`system_info()` 返回 `elevated` 与 `integrity`；目标进程级别更高时，`type_text`、`keys`、`ui click`、`background`、`dexter_act` 会在聚焦/注入前直接报错，不再静默失败。需要控制管理员窗口时，用 `system_info(action="relaunch_elevated")`（或 `python -m wincontrol_mcp info --relaunch`）走 UAC；新进程是独立控制台，**不会接管当前 MCP stdio**，要让 MCP 宿主以管理员身份重启。`WINCONTROL_DRY_RUN=1` 下只返回命令、不弹 UAC。
 2. **完全控制权**：等于把鼠标键盘交给 agent。所有变更动作写 `actions.log`，便于复查。
 3. **Dexter-1 只会鼠标**：不会键盘、不会规划、不会判断任务完成；规划与校验仍归 agent。
-4. **后台消息覆盖有限**：原生菜单用 `background(action="menu")`（WM_COMMAND）可靠，键盘提交用 `background(action="key")` 对常规 Win32 控件有效；自绘控件、Chromium/Electron 基本无效，且 `key` 不支持修饰键组合。
+4. **后台消息覆盖有限**：原生菜单用 `background(action="menu")`（WM_COMMAND）可靠，键盘提交用 `background(action="key")` 对常规 Win32 控件有效；但字符依赖目标的 `TranslateMessage`、焦点控件只在同一顶层窗口内才采用，取不到会退回窗口本身（结果带 `warning`），自绘控件、Chromium/Electron 基本无效，且 `key` 不支持修饰键组合。
 
 ## License
 
