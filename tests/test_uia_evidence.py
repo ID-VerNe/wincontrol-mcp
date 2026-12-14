@@ -36,6 +36,9 @@ class _FakeAuto:
     def GetRootControl(self):
         return _FakeRoot()
 
+    def ControlFromPoint(self, x, y):
+        return _FakeRoot().ControlFromPoint(x, y)
+
 
 @pytest.fixture(autouse=True)
 def _isolated(monkeypatch):
@@ -75,6 +78,9 @@ def test_element_from_point_returns_none_on_blank_area(monkeypatch):
         def GetRootControl(self):
             return _BlankRoot()
 
+        def ControlFromPoint(self, x, y):
+            return _BlankRoot().ControlFromPoint(x, y)
+
     monkeypatch.setattr(uia_mod, "_auto", lambda: _BlankAuto())
     assert uia_mod.element_from_point(10, 20) is None
 
@@ -91,6 +97,9 @@ def test_element_from_point_survives_pattern_failure(monkeypatch):
     class _Auto:
         def GetRootControl(self):
             return _Root()
+
+        def ControlFromPoint(self, x, y):
+            return _Root().ControlFromPoint(x, y)
 
     monkeypatch.setattr(uia_mod, "_auto", lambda: _Auto())
     info = uia_mod.element_from_point(1, 2)
@@ -143,3 +152,65 @@ def test_value_of_missing_element():
     result = uia_mod.value_of(42, "Nope")
     assert result["found"] is False
     assert result["value"] is None
+
+
+def test_element_from_point_marks_bbox_hit():
+    info = uia_mod.element_from_point(10, 20)
+    assert info["bbox_hit"] is True
+    assert info["point_offset"] == [0, 0]
+
+
+def test_element_from_point_reports_point_outside_bbox():
+    # Mixed-DPI symptom (#31): ControlFromPoint answers, but with a control
+    # whose own bbox does not contain the queried physical point. The element
+    # is still returned; bbox_hit says the name is not evidence of the hit.
+    info = uia_mod.element_from_point(400, 300)
+    assert info is not None
+    assert info["name"] == "Address"
+    assert info["bbox_hit"] is False
+    assert info["point_offset"] == [300, 280]
+
+
+def test_point_bbox_hit_tolerates_rounding():
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 102, -1)["bbox_hit"] is True
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 103, 0)["bbox_hit"] is False
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 0, 0)["point_offset"] == [0, 0]
+    assert uia_mod.point_bbox_hit(None, 0, 0) == {}
+
+
+def test_point_bbox_hit_handles_negative_coordinates():
+    # Left-hand monitors live at x < 0; the per-axis distance stays positive.
+    assert uia_mod.point_bbox_hit([-2000, 0, -1000, 20], -2003, 0) == {
+        "bbox_hit": False,
+        "point_offset": [3, 0],
+    }
+
+
+def test_point_bbox_hit_skips_degenerate_bbox():
+    # right == left / bottom == top: there is no rectangle to test against, so
+    # report nothing instead of calling a legitimate element a mismatch.
+    assert uia_mod.point_bbox_hit([500, 300, 500, 300], 1200, 400) == {}
+    assert uia_mod.point_bbox_hit([0, 20, 100, 20], 0, 0) == {}
+
+
+def test_element_from_point_uses_module_level_hit_test(monkeypatch):
+    # uiautomation 2.0.29 hit-tests through auto.ControlFromPoint; the PaneControl
+    # from GetRootControl() has no such method, which made every real call fail
+    # (#33).
+    calls = {"n": 0}
+
+    def hit_test(x, y):
+        calls["n"] += 1
+        return _FakeCtrl()
+
+    monkeypatch.setattr(uia_mod, "_auto", lambda: SimpleNamespace(ControlFromPoint=hit_test))
+    info = uia_mod.element_from_point(10, 20)
+    assert info["name"] == "Address"
+    assert info["bbox_hit"] is True
+    assert calls["n"] == 1
+
+
+def test_element_from_point_without_hit_test_raises(monkeypatch):
+    monkeypatch.setattr(uia_mod, "_auto", lambda: SimpleNamespace())
+    with pytest.raises(RuntimeError, match="ControlFromPoint"):
+        uia_mod.element_from_point(10, 20)

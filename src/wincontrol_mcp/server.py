@@ -3349,9 +3349,21 @@ def dexter_act(
                 payload["element_after_error"] = f"{type(exc).__name__}: {exc}"
             else:
                 payload["element_after"] = element
-                payload["element_after_status"] = (
-                    "found" if element else "no_element_at_point"
-                )
+                if not element:
+                    status = "no_element_at_point"
+                elif element.get("bbox_hit") is False:
+                    # The element UIA named does not contain the click point:
+                    # a coordinate-space symptom (mixed DPI), so the name is
+                    # not evidence of what was hit (#31).
+                    status = "bbox_mismatch"
+                elif not element.get("bbox_hit"):
+                    # bbox_hit False is handled above; None/absent/0 means there
+                    # is no usable bbox: the name came back, but nothing proves
+                    # it covers the point.
+                    status = "found_unverified"
+                else:
+                    status = "found"
+                payload["element_after_status"] = status
         after_element = payload.get("element_after")
         _audit(
             "dexter_act",
@@ -3367,6 +3379,13 @@ def dexter_act(
                 "title_after": payload.get("title_after"),
                 "element_after": (
                     after_element.get("name") if isinstance(after_element, dict) else None
+                ),
+                # bbox_mismatch means the name is not trustworthy, so keep how
+                # far off the point was.
+                "element_after_offset": (
+                    after_element.get("point_offset")
+                    if isinstance(after_element, dict)
+                    else None
                 ),
                 "element_after_status": payload.get("element_after_status"),
             },
