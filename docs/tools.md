@@ -109,7 +109,7 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 ```json
 {"ok": false, "kind": "element", "decidable": true, "expected": {"name": "New folder", "exists": true},
  "actual": {"found": false, "candidates": [{"name": "Old folder", "role": "ListItem"}]},
- "elapsed_s": 0.12,
+ "elapsed_s": 0.12, "probe_s": 0.11, "sleep_s": 0.0, "polls": 1,
  "evidence": {"screenshot": "var/evidence/20261214_103000_123_element.png",
               "uia": "var/evidence/20261214_103000_123_element_uia.json",
               "foreground": {"hwnd": 1234, "title": "Downloads", "pid": 4242}}}
@@ -123,7 +123,8 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 | `process` | `pid` 或 `process` | 按 `tasklist` 的 image name 判断 `running`；`process="explorer"` 自动补 `.exe` |
 
 - `timeout>0` 时 `window` / `element` / `process` 轮询到**完整谓词**成立或超时，而不是"窗口一出现就返回"：`state`/`title_contains`/`value`/`running` 每轮重新判定。`region` 不轮询。`window` 的 `exists=False` 会等窗口消失，`element` 的 `exists=False` 会等控件消失。
-- `element` **每轮重新解析目标窗口**，所以对话框还没弹出时会一直等到它出现（`timeout` 生效），不会一上来就判失败；窗口确实不存在时按"控件不存在"处理（`exists=False` 立刻成立），放弃时 `actual.note` 里带最近似候选（`closest: ...`），轮询途中不反复打分。
+- `timeout` 只约束**轮询窗口**，不是整次调用的硬预算。`elapsed_s` 是总耗时，`probe_s` 是探针累计（窗口枚举、UIA 扫描、`tasklist`），`sleep_s` 是轮询间隔的累计等待，`polls` 是探针次数，`elapsed_s ≈ probe_s + sleep_s`（失败时的证据采集不计入）。`timeout=0.1` 时 `sleep_s` 不会超过 0.1，但巨型 UI 树上单次 `read_element` 自身可能更贵，`probe_s` 会如实反映；要更硬的预算只能缩短 `timeout`，单次探针的固有耗时尚无参数可切（见 issue #29）。
+- `element` **每轮重新解析目标窗口**，所以对话框还没弹出时会一直等到它出现（`timeout` 生效），不会一上来就判失败；窗口确实不存在时按"控件不存在"处理（`exists=False` 立刻成立）。放弃时最后再打一次带候选解释的探针，这次的结果**参与判定**：窗口恰在这一刻出现就按真实结果判一次（`actual.note` 写明"window appeared on the give-up probe"），探针自己失败则 `decidable=false` + `actual.error`，只有确实没有窗口才报最近似候选（`closest: ...`）；轮询途中不反复打分。
 - 探针本身失败（窗口枚举/UIA 抛错、`tasklist` 不可读）时结果顶层 `decidable=false`，`actual.error` / `actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"不存在"**，`exists=False` / `running=False` 一律不成立，不要按"已关闭/已退出"处理。三类 kind 用同一策略：重试 3 次（`interval` 间隔）后仍不可判定就返回，不会把整个 `timeout` 耗在反复探测上。
 - `baseline` 读不了（路径写错、文件损坏、尺寸不一致）属于输入问题，直接 `ToolError`，不会伪装成 `ok=false`——否则 agent 会把"比对不了"读成"画面变了"。
 - 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 **组**证据（`WINCONTROL_EVIDENCE_KEEP` 可调，坏值回落默认），超出按 mtime + 文件名淘汰最旧的整组，PNG 与它的 `_uia.json` 不会被拆散。升级前留下的旧证据可能按不同 stamp 分组，只影响淘汰顺序，不影响正确性。

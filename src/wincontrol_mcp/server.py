@@ -2433,15 +2433,33 @@ _EXPECT_WINDOW_STATES = {"visible", "exists", "normal", "maximized", "minimized"
 _PROBE_ATTEMPTS = 3
 
 
-def _poll_sleep(interval: float, deadline: float) -> None:
+def _poll_sleep(interval: float, deadline: float) -> float:
     """Sleep between polls without overshooting the caller's timeout.
 
     A plain sleep(interval) lets timeout=0.1 with interval=1.0 run for a full
     second, so the reported elapsed_s no longer matches the requested bound.
+
+    Returns the seconds actually slept so ``expect()`` can report sleep_s
+    apart from probe_s: timeout bounds the polling window, not one probe.
     """
     remaining = deadline - time.monotonic()
-    if remaining > 0:
-        time.sleep(min(interval, remaining))
+    if remaining <= 0:
+        return 0.0
+    slept = min(interval, remaining)
+    time.sleep(slept)
+    return slept
+
+
+def _note_poll(stats: dict | None) -> None:
+    """Count one poll iteration for the expect() payload."""
+    if stats is not None:
+        stats["polls"] = stats.get("polls", 0) + 1
+
+
+def _note_sleep(stats: dict | None, slept: float) -> None:
+    """Accumulate real sleeping time, kept apart from probe time."""
+    if stats is not None:
+        stats["sleep_s"] = stats.get("sleep_s", 0.0) + slept
 
 
 def _window_actual(hwnd: int | None, title: str) -> dict:
@@ -2526,6 +2544,7 @@ def _expect_window(
     title_contains: str,
     timeout: float,
     interval: float,
+    stats: dict | None = None,
 ) -> tuple[bool, dict]:
     """Poll the FULL predicate, not just "the window exists".
 
@@ -2536,18 +2555,19 @@ def _expect_window(
     deadline = time.monotonic() + max(0.0, timeout)
     blind = 0
     while True:
+        _note_poll(stats)
         actual = _window_actual(hwnd, title)
         ok = _window_ok(actual, exists, state, title_contains)
         if actual.get("decidable") is False:
             blind += 1
             if blind >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
                 return False, actual
-            _poll_sleep(interval, deadline)
+            _note_sleep(stats, _poll_sleep(interval, deadline))
             continue
         blind = 0
         if ok or time.monotonic() >= deadline:
             return ok, actual
-        _poll_sleep(interval, deadline)
+        _note_sleep(stats, _poll_sleep(interval, deadline))
 
 
 def _probe_window(hwnd: int | None, title: str, explain: bool = False) -> dict:
@@ -2567,6 +2587,124 @@ def _probe_window(hwnd: int | None, title: str, explain: bool = False) -> dict:
         return {"present": None, "error": f"{type(exc).__name__}: {exc}"}
 
 
+def _element_actual(
+    wid: int,
+    wtitle: str,
+    name: str,
+    role: str | None,
+    exists: bool,
+    value: str | None,
+    value_contains: str | None,
+    want_value: bool,
+    max_depth: int,
+) -> tuple[bool, dict]:
+    """Read the element once and judge it; a failed read is never "absent".
+
+    Shared by the polling loop and the give-up probe so both paths agree on
+    what a UIA failure means (found=None + decidable=False, not found=False).
+    """
+    try:
+        read = uia_mod.read_element(
+            wid,
+            name,
+            role=role,
+            max_depth=max_depth,
+            want_value=want_value,
+        )
+    except Exception as exc:
+        # UIA failure is "could not look", not "the element is gone".
+        return False, {
+            "found": None,
+            "decidable": False,
+            "hwnd": wid,
+            "window": wtitle,
+            "error": f"{type(exc).__name__}: {exc}",
+            "candidates": [],
+        }
+    actual = {
+        "found": bool(read["found"]),
+        "decidable": True,
+        "hwnd": wid,
+        "window": wtitle,
+        "candidates": read.get("candidates", [])[:3],
+    }
+    ok = actual["found"] == bool(exists)
+    if read["found"]:
+        actual["element"] = read["element"]
+        if want_value:
+            actual["value"] = read.get("value")
+            if read.get("value_error"):
+                actual["value_error"] = read["value_error"]
+            if value is not None:
+                ok = ok and read.get("value") == value
+            if value_contains is not None:
+                ok = ok and value_contains in (read.get("value") or "")
+    return ok, actual
+
+
+def _give_up_element(
+    hwnd: int | None,
+    title: str,
+    probe: dict,
+    name: str,
+    role: str | None,
+    exists: bool,
+    value: str | None,
+    value_contains: str | None,
+    want_value: bool,
+    max_depth: int,
+) -> tuple[bool, dict, int | None]:
+    """Last probe when the polling window is over.
+
+    The explain probe is paid for to get the closest-match hint, but its
+    result still has to decide (issue #30):
+
+    * the window appeared right at the deadline -> judge the element there
+      instead of claiming "no visible window matching ...";
+    * the probe itself failed -> decidable=False with the error, never a
+      made-up absence.
+    """
+    final = _probe_window(hwnd, title, explain=True)
+    if final["present"] is None:
+        return False, {
+            "found": None,
+            "decidable": False,
+            "hwnd": final.get("hwnd") or hwnd,
+            "window": "",
+            "error": final.get("error") or "final window probe failed",
+            "candidates": [],
+            "note": "final window probe failed; cannot decide element absence",
+        }, None
+    if final["present"] is True:
+        wid, wtitle = int(final["hwnd"]), final["title"]
+        ok, actual = _element_actual(
+            wid, wtitle, name, role, exists, value, value_contains,
+            want_value, max_depth,
+        )
+        if actual.get("decidable") is False:
+            actual["note"] = (
+                "window appeared on the give-up probe; element read failed"
+            )
+        elif ok:
+            actual["note"] = (
+                "window appeared on the give-up probe; assertion held there"
+            )
+        else:
+            actual["note"] = (
+                "window appeared on the give-up probe; assertion failed there"
+            )
+        return ok, actual, wid
+    return False, {
+        "found": False,
+        "decidable": True,
+        "hwnd": hwnd,
+        "window": "",
+        "candidates": [],
+        "note": final.get("reason") or probe.get("reason")
+        or "target window not found",
+    }, None
+
+
 def _expect_element(
     hwnd: int | None,
     title: str,
@@ -2578,6 +2716,7 @@ def _expect_element(
     timeout: float,
     interval: float,
     max_depth: int,
+    stats: dict | None = None,
 ) -> tuple[bool, dict, int | None]:
     """Assert on a UIA element; the window itself is re-resolved every poll.
 
@@ -2594,6 +2733,7 @@ def _expect_element(
     wid: int | None = None
     blind = 0
     while True:
+        _note_poll(stats)
         probe = _probe_window(hwnd, title)
         if probe["present"] is None:
             # Probe failed: retry a bounded number of times, then report
@@ -2608,7 +2748,7 @@ def _expect_element(
                     "candidates": [],
                 }
                 return False, actual, None
-            _poll_sleep(interval, deadline)
+            _note_sleep(stats, _poll_sleep(interval, deadline))
             continue
         blind = 0
         if probe["present"] is False:
@@ -2624,64 +2764,27 @@ def _expect_element(
                 }
                 return True, actual, None
             if time.monotonic() >= deadline:
-                # Pay for the closest-match hint only on the probe that gives up.
-                final = _probe_window(hwnd, title, explain=True)
-                actual = {
-                    "found": False,
-                    "decidable": True,
-                    "hwnd": hwnd,
-                    "window": "",
-                    "candidates": [],
-                    "note": final.get("reason") or probe.get("reason")
-                    or "target window not found",
-                }
-                return False, actual, None
-            _poll_sleep(interval, deadline)
+                return _give_up_element(
+                    hwnd, title, probe, name, role, exists, value,
+                    value_contains, want_value, max_depth,
+                )
+            _note_sleep(stats, _poll_sleep(interval, deadline))
             continue
         wid, wtitle = int(probe["hwnd"]), probe["title"]
-        try:
-            read = uia_mod.read_element(
-                wid,
-                name,
-                role=role,
-                max_depth=max_depth,
-                want_value=want_value,
-            )
-        except Exception as exc:
-            # UIA failure is "could not look", not "the element is gone".
-            actual = {
-                "found": None,
-                "decidable": False,
-                "hwnd": wid,
-                "window": wtitle,
-                "error": f"{type(exc).__name__}: {exc}",
-                "candidates": [],
-            }
+        ok, actual = _element_actual(
+            wid, wtitle, name, role, exists, value, value_contains,
+            want_value, max_depth,
+        )
+        if actual.get("decidable") is False:
+            # A failed UIA read is "could not look", not "the element is gone":
+            # same fail-fast as before this refactor, never a silent absence.
             return False, actual, wid
-        actual = {
-            "found": bool(read["found"]),
-            "decidable": True,
-            "hwnd": wid,
-            "window": wtitle,
-            "candidates": read.get("candidates", [])[:3],
-        }
-        ok = actual["found"] == bool(exists)
-        if read["found"]:
-            actual["element"] = read["element"]
-            if want_value:
-                actual["value"] = read.get("value")
-                if read.get("value_error"):
-                    actual["value_error"] = read["value_error"]
-                if value is not None:
-                    ok = ok and read.get("value") == value
-                if value_contains is not None:
-                    ok = ok and value_contains in (read.get("value") or "")
         if ok and not exists:
             # exists=False is satisfied by absence; no value criteria to wait for.
             return True, actual, wid
         if ok or time.monotonic() >= deadline:
             return ok, actual, wid
-        _poll_sleep(interval, deadline)
+        _note_sleep(stats, _poll_sleep(interval, deadline))
 
 
 def _expect_region(
@@ -2833,6 +2936,7 @@ def _expect_process(
     running: bool,
     timeout: float,
     interval: float,
+    stats: dict | None = None,
 ) -> tuple[bool, dict]:
     name = (process or "").strip().lower()
     if pid is None and not name:
@@ -2840,6 +2944,7 @@ def _expect_process(
     deadline = time.monotonic() + max(0.0, timeout)
     attempts = 0
     while True:
+        _note_poll(stats)
         found, actual = _process_actual(pid, process)
         attempts += 1
         if found is None:
@@ -2848,12 +2953,12 @@ def _expect_process(
             # burn a long timeout spawning a process every interval.
             if attempts >= _PROBE_ATTEMPTS or time.monotonic() >= deadline:
                 return False, actual
-            _poll_sleep(interval, deadline)
+            _note_sleep(stats, _poll_sleep(interval, deadline))
             continue
         ok = found == bool(running)
         if ok or time.monotonic() >= deadline:
             return ok, actual
-        _poll_sleep(interval, deadline)
+        _note_sleep(stats, _poll_sleep(interval, deadline))
 
 
 @server.tool()
@@ -2895,8 +3000,12 @@ def expect(
       means the region differs from baseline, changed=False means it matches.
     kind="process": pid or process image name; checks running.
 
-    Returns {ok, kind, expected, actual, elapsed_s}; on failure it also writes
-    a screenshot + UIA snapshot under var/evidence/ and adds their paths.
+    Returns {ok, kind, expected, actual, elapsed_s, probe_s, sleep_s, polls};
+    on failure it also writes a screenshot + UIA snapshot under var/evidence/
+    and adds their paths. probe_s is time spent looking, sleep_s is time spent
+    waiting between polls, so elapsed_s ~= probe_s + sleep_s; timeout bounds
+    the polling window, not a single probe (a UIA scan or tasklist call can
+    outlast it). Evidence collection is excluded from all three numbers.
     raise_on_fail=True turns a failed assertion into a ToolError instead.
 
     timeout>0 polls until the whole predicate holds (window state/title,
@@ -2930,12 +3039,14 @@ def expect(
     threshold = max(0, min(int(threshold), 254))
     max_depth = max(0, min(int(max_depth), 12))
     started = time.monotonic()
+    stats = {"polls": 0, "sleep_s": 0.0}
     wid: int | None = None
     bbox = None
     image = None
     if kind == "window":
         ok, actual = _expect_window(
-            hwnd, title, exists, state, title_contains, timeout, interval
+            hwnd, title, exists, state, title_contains, timeout, interval,
+            stats=stats,
         )
         if actual.get("found"):
             wid = int(actual["hwnd"])
@@ -2948,7 +3059,7 @@ def expect(
     elif kind == "element":
         ok, actual, wid = _expect_element(
             hwnd, title, name, role, exists, value, value_contains,
-            timeout, interval, max_depth,
+            timeout, interval, max_depth, stats=stats,
         )
         expected = {
             "exists": exists,
@@ -2969,15 +3080,22 @@ def expect(
             "threshold": threshold,
         }
     else:
-        ok, actual = _expect_process(pid, process, running, timeout, interval)
+        ok, actual = _expect_process(pid, process, running, timeout, interval, stats=stats)
         expected = {"pid": pid, "process": process or None, "running": running}
+    # Snapshot the timing before evidence collection: probe_s is "time spent
+    # looking", which is what an agent needs to tell "scan was expensive" from
+    # "we waited the whole timeout" (timeout bounds polling, not one probe).
+    elapsed = time.monotonic() - started
     payload = {
         "ok": bool(ok),
         "kind": kind,
         "decidable": bool(actual.get("decidable", True)),
         "expected": expected,
         "actual": actual,
-        "elapsed_s": round(time.monotonic() - started, 3),
+        "elapsed_s": round(elapsed, 3),
+        "probe_s": round(max(0.0, elapsed - stats["sleep_s"]), 3),
+        "sleep_s": round(stats["sleep_s"], 3),
+        "polls": int(stats["polls"]),
     }
     if not ok and evidence and not _dry_run_enabled():
         payload["evidence"] = _collect_evidence(kind, wid=wid, bbox=bbox, image=image)

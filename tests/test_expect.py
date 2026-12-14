@@ -837,3 +837,121 @@ def test_expect_polling_does_not_overshoot_timeout(monkeypatch):
     )
     assert payload["ok"] is False
     assert payload["elapsed_s"] < 0.3
+
+
+# --- issue #30: the give-up probe decides, it is not just a note factory ---
+
+
+def _absent_until_explain(monkeypatch, final):
+    """Polling probes report absence; only the explain=True probe is scripted.
+
+    ``_probe_window(hwnd, title)`` polls with explain=False, so explain=True
+    is exactly the give-up probe and can be scripted on its own.
+    """
+    calls = {"polled": 0, "explain": 0}
+
+    def fake_resolve(hwnd, title, explain=False):
+        if explain:
+            calls["explain"] += 1
+            if isinstance(final, Exception):
+                raise final
+            return final
+        calls["polled"] += 1
+        err = ValueError("no visible window matching 'Dialog'")
+        err.absent = True
+        raise err
+
+    monkeypatch.setattr(server, "_resolve_window", fake_resolve)
+    return calls
+
+
+def test_expect_element_window_appearing_on_giveup_probe_is_judged(monkeypatch):
+    # The window surfaces exactly on the last probe: reporting "no visible
+    # window" would be a lie, and the element is actually there.
+    calls = _absent_until_explain(monkeypatch, (42, "Dialog"))
+    monkeypatch.setattr(server.uia_mod, "read_element", lambda *a, **k: _found(""))
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.05, interval=0.02,
+            evidence=False,
+        )
+    )
+    assert calls["explain"] == 1
+    assert payload["ok"] is True
+    assert payload["actual"]["hwnd"] == 42
+    assert payload["actual"]["window"] == "Dialog"
+    assert "give-up probe" in payload["actual"]["note"]
+
+
+def test_expect_element_window_appeared_but_element_missing_says_so(monkeypatch):
+    _absent_until_explain(monkeypatch, (42, "Dialog"))
+    monkeypatch.setattr(server.uia_mod, "read_element", lambda *a, **k: _missing())
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.05, interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is True
+    assert payload["actual"]["found"] is False
+    assert "no visible window" not in payload["actual"]["note"]
+    assert "give-up probe" in payload["actual"]["note"]
+
+
+def test_expect_element_giveup_probe_failure_is_undecidable(monkeypatch):
+    # The final probe threw: "could not look" must not be reported as the
+    # decidable absence the old note implied.
+    _absent_until_explain(monkeypatch, RuntimeError("com broke"))
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.05, interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is False
+    assert payload["decidable"] is False
+    assert payload["actual"]["found"] is None
+    assert "com broke" in payload["actual"]["error"]
+
+
+# --- issue #29: timeout bounds polling, not a one-probe budget ---
+
+
+def test_poll_sleep_returns_the_seconds_it_slept():
+    start = time.monotonic()
+    slept = server._poll_sleep(0.05, start + 1)
+    assert 0.03 <= slept <= 0.2
+    assert abs((time.monotonic() - start) - slept) < 0.05
+    assert server._poll_sleep(1.0, time.monotonic() - 1) == 0.0
+
+
+def test_expect_payload_splits_probe_time_from_sleep(monkeypatch):
+    _element_reader(monkeypatch, [_found("")])
+    payload = _payload(
+        server.expect("element", hwnd=42, name="New folder", evidence=False)
+    )
+    assert payload["ok"] is True
+    assert payload["polls"] == 1
+    assert payload["sleep_s"] == 0
+    assert payload["probe_s"] >= 0
+    assert payload["elapsed_s"] >= payload["sleep_s"]
+
+
+def test_expect_sleep_stays_inside_timeout_while_probe_is_separate(monkeypatch):
+    err = ValueError("no visible window matching 'Dialog'")
+    err.absent = True
+    monkeypatch.setattr(
+        server, "_resolve_window", lambda hwnd, title, explain=True: (_ for _ in ()).throw(err)
+    )
+    payload = _payload(
+        server.expect(
+            "element", title="Dialog", name="OK", timeout=0.1, interval=1.0,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is False
+    # interval=1.0 is clamped to the remaining deadline: sleep never overshoots.
+    assert 0 <= payload["sleep_s"] <= 0.12
+    assert payload["probe_s"] >= 0
+    assert payload["polls"] >= 2
