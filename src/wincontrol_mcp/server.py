@@ -84,8 +84,10 @@ from wincontrol_mcp.win32.dpi import (
 )
 from wincontrol_mcp.win32.input import (
     cursor_pos as input_cursor_pos,
+    is_key_token,
     key_event,
     press_enter as input_press_enter,
+    resolve_key,
     send_inputs,
     type_text as input_type_text,
     wheel_at,
@@ -138,15 +140,6 @@ _BUTTON_FLAGS = {
     "middle": (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
 }
 
-_VK = {
-    "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
-    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
-    "insert": 0x2D, "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
-    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
-    "printscreen": 0x2C, "capslock": 0x14, "menu": 0x5D, "apps": 0x5D,
-    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10,
-    "win": 0x5B, "windows": 0x5B, "super": 0x5B, "meta": 0x5B,
-}
 
 
 # ------------------------------------------------------------ input plumbing
@@ -164,30 +157,11 @@ def _key(vk: int, up: bool = False) -> INPUT:
 
 
 def _resolve_key(token: str) -> int:
-    t = token.strip().lower()
-    if not t:
-        raise ValueError("empty key")
-    if t in _VK:
-        return _VK[t]
-    if len(t) == 1 and t.isalnum():
-        return ord(t.upper())
-    if t[0] == "f" and t[1:].isdigit():
-        n = int(t[1:])
-        if 1 <= n <= 24:
-            return 0x6F + n  # F1=0x70 ... F24=0x87
-        raise ValueError(f"unknown function key: {token!r} (F1-F24)")
-    raise ValueError(f"unknown key: {token!r}")
+    return resolve_key(token)
 
 
 def _is_key_token(token: str) -> bool:
-    t = token.strip().lower()
-    if not t:
-        return False
-    if t in _VK:
-        return True
-    if len(t) == 1 and t.isalnum():
-        return True
-    return t[0] == "f" and t[1:].isdigit() and 1 <= int(t[1:]) <= 24
+    return is_key_token(token)
 
 
 def _combo_inputs(keys: str) -> list[INPUT]:
@@ -831,6 +805,63 @@ def bg_scroll(title: str, amount: int, x: int | None = None, y: int | None = Non
     cx, cy = posted["client"]
     _audit("bg_scroll", {"title": wtitle, "hwnd": wid, "screen": [sx, sy], "amount": amount})
     return f"posted {amount} wheel ticks to {wtitle!r} at client ({cx}, {cy}); cursor untouched"
+
+
+@safe
+def bg_key(title: str, tokens: list[str], hwnd: int | None = None) -> str:
+    """Post keyboard messages into a window's focused control (background).
+
+    Unlike keys(), nothing is injected through SendInput: WM_CHAR (text) and
+    WM_KEYDOWN/WM_KEYUP (key names) go to the control that owns keyboard focus
+    in the target's UI thread and belongs to the same top-level window
+    (Explorer's inline rename, a dialog's edit box), so the window is never
+    activated. Same reach as the rest of background(): conventional Win32
+    controls yes, UWP/XAML and Chromium/Electron often ignore posted input.
+
+    tokens: "text:..." for literal text, one printable char, or a key name
+    (enter/tab/esc/up/.../f1-f24). Modifier combos are rejected - posted
+    messages carry no keyboard state.
+    """
+    wid, wtitle = _resolve_window(hwnd, title)
+    _ensure_injectable(wid)
+    # Validate and classify before any side effect, so a combo is rejected the
+    # same way (and the same message content) in dry run and for real.
+    planned = background_mod.plan(tokens)
+    masked = _text_payload(planned["text"]) if planned["text"] else {}
+    if _dry_run_enabled():
+        return _dry_run_result(
+            "bg_key", title=wtitle, hwnd=wid, keys=planned["keys"],
+            tokens=len(tokens), **masked,
+        )
+    result = background_mod.key(wid, tokens)
+    _audit(
+        "bg_key",
+        {
+            "title": wtitle,
+            "hwnd": wid,
+            "target": result["target"],
+            "posted_to": result["hwnd"],
+            "keys": result["keys"],
+            "chars": result["chars"],
+            "failed": result["failed"],
+            **masked,
+        },
+    )
+    if result["keydowns"] or result["keyups"]:
+        sent = " + ".join(result["keys"])
+    elif result["chars"]:
+        sent = f"{result['chars']} chars"
+    else:
+        sent = "nothing"
+    text = (
+        f"posted {sent} to {result['target']} {result['hwnd']} of {wtitle!r}; "
+        "no foreground, no cursor, no SendInput"
+    )
+    if result.get("warning"):
+        text += f"; warning: {result['warning']}"
+    if result["failed"]:
+        text += f"; {result['failed']} messages were refused by the target"
+    return text
 
 
 @safe
@@ -2128,6 +2159,7 @@ def background(
     double: bool = False,
     path: str = "",
     amount: int = 0,
+    keys: list[str] | str = "",
 ) -> str:
     """Post input into a window without moving the cursor or focusing it.
 
@@ -2135,6 +2167,12 @@ def background(
       click  - x, y, button (left/right/middle), double
       menu   - path "编辑,全选" via WM_COMMAND
       scroll - amount wheel ticks (positive up), default window center
+      key    - keys: "text:..." for literal text, a printable char, or a key
+               name (enter/tab/esc/up/.../f1-f24); posted to the control that
+               owns keyboard focus in the target's thread, so an inline rename
+               or address bar can be committed without the foreground.
+               Modifier combos are not supported (posted messages carry no
+               keyboard state).
     Use title or hwnd. Conventional Win32 only; Chromium often ignores it.
     """
     action = (action or "").strip().lower()
@@ -2148,7 +2186,12 @@ def background(
         return bg_menu(title, path, hwnd=hwnd)
     if action == "scroll":
         return bg_scroll(title, amount, x, y, hwnd=hwnd)
-    raise ValueError("action must be click, menu or scroll")
+    if action == "key":
+        seq = [keys] if isinstance(keys, str) else list(keys or [])
+        if not seq or not all(str(k).strip() for k in seq):
+            raise ValueError("action='key' requires keys")
+        return bg_key(title, seq, hwnd=hwnd)
+    raise ValueError("action must be click, menu, scroll or key")
 
 
 @server.tool()

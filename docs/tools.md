@@ -230,7 +230,7 @@ clipboard(action="get", text="")
 
 ```text
 background(action, title?, hwnd?, x?, y?, button="left",
-           double=False, path="", amount=0)
+           double=False, path="", amount=0, keys="")
 ```
 
 | action | 说明 |
@@ -238,8 +238,24 @@ background(action, title?, hwnd?, x?, y?, button="left",
 | `click` | 向窗口消息队列 post 点击；需 `x/y`；可 `double` |
 | `menu` | 按路径执行原生菜单，例如 `"文件,保存"`（WM_COMMAND） |
 | `scroll` | post 滚轮；`amount` 正上负下，默认窗口中心 |
+| `key` | post 键盘到**该线程持焦点的控件**：`keys` 取 `"text:..."`、单个可打印字符或键名（`enter`/`tab`/`esc`/`up`/`f1`…）。文本走 `WM_CHAR`（每个 UTF-16 单元一条），键名走 `WM_KEYDOWN` + `WM_KEYUP`，字符由目标自己的 `TranslateMessage` 生成——**不要再补一条 `WM_CHAR`**，否则会重复（真机实测一个 `enter` 打出两个换行）。不支持修饰键组合（posted 消息不带键盘状态，`ctrl+a` 会变成裸 `a`）。 |
 
 物理光标不动、窗口不聚焦。传统 Win32 可靠；Chromium/Electron、自绘控件通常忽略。
+
+`key` 的定位是补上 UIA 模式操作缺的那一步"提交"：`ui(action="set_value")` 写进重命名框/地址栏后，`background(action="key", keys="enter")` 提交。目标控件按 `GetGUIThreadInfo` 取，**只接受与目标同属一个顶层窗口的焦点控件**（同一 UI 线程常挂多个顶层窗口，否则文本会打进调用方没指定的那个窗口）；取不到焦点控件时退回窗口本身，返回里带 `warning`——这时很多控件会忽略 posted 消息，不要假定成功。
+
+限制：
+
+- 键名只发 `WM_KEYDOWN`/`WM_KEYUP`，字符依赖目标消息循环的 `TranslateMessage`；没有翻译循环的窗口（部分 Electron、自绘控件）会**静默无效**。
+- 所有 `PostMessageW` 返回值都检查：`chars`/`keydowns`/`keyups` 只统计**目标接受**的消息，被拒绝的条数在结果文本里报 `refused`（审计字段名 `failed`）；全被拒绝时结果以 `posted nothing` 开头，不要当成功。
+- 不支持修饰键组合（posted 消息不带键盘状态）与 IME。
+- Explorer 内联重命名的端到端提交**尚未真机验证**（要先真实新建/改名一个文件夹）。
+
+```text
+# 后台提交内联重命名（示例；先在临时目录验证过再用在真实文件上）
+ui(action="set_value", hwnd=..., name="新建文件夹", value="2026-12-14 20:30")
+background(action="key", hwnd=..., keys="enter")
+```
 
 ## 系统
 

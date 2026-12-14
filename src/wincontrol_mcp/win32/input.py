@@ -110,3 +110,44 @@ def wheel_at(x: int, y: int, scroll: float) -> None:
     user32.SetCursorPos(int(x), int(y))
     time.sleep(0.03)
     user32.mouse_event(MOUSEEVENTF_WHEEL, 0, 0, int(round(scroll * 120)), 0)
+
+
+# ------------------------------------------------------------------ key names
+# Shared with the background (posted-key) path so "enter" means the same thing
+# whether the key is injected or posted.
+
+VK_NAMES = {
+    "enter": 0x0D, "return": 0x0D, "tab": 0x09, "esc": 0x1B, "escape": 0x1B,
+    "space": 0x20, "backspace": 0x08, "delete": 0x2E, "del": 0x2E,
+    "insert": 0x2D, "up": 0x26, "down": 0x28, "left": 0x25, "right": 0x27,
+    "home": 0x24, "end": 0x23, "pageup": 0x21, "pagedown": 0x22,
+    "printscreen": 0x2C, "capslock": 0x14, "menu": 0x5D, "apps": 0x5D,
+    "ctrl": 0x11, "control": 0x11, "alt": 0x12, "shift": 0x10,
+    "win": 0x5B, "windows": 0x5B, "super": 0x5B, "meta": 0x5B,
+}
+
+def resolve_key(token: str) -> int:
+    t = (token or "").strip().lower()
+    if not t:
+        raise ValueError("empty key")
+    if t in VK_NAMES:
+        return VK_NAMES[t]
+    if len(t) == 1 and t.isalnum():
+        return ord(t.upper())
+    if t[0] == "f" and t[1:].isdigit():
+        n = int(t[1:])
+        if 1 <= n <= 24:
+            return 0x6F + n  # F1=0x70 ... F24=0x87
+        raise ValueError(f"unknown function key: {token!r} (F1-F24)")
+    raise ValueError(f"unknown key: {token!r}")
+
+
+def is_key_token(token: str) -> bool:
+    t = (token or "").strip().lower()
+    if not t:
+        return False
+    if t in VK_NAMES:
+        return True
+    if len(t) == 1 and t.isalnum():
+        return True
+    return t[0] == "f" and t[1:].isdigit() and 1 <= int(t[1:]) <= 24
