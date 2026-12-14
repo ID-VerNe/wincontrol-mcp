@@ -3356,9 +3356,10 @@ def dexter_act(
                     # a coordinate-space symptom (mixed DPI), so the name is
                     # not evidence of what was hit (#31).
                     status = "bbox_mismatch"
-                elif element.get("bbox_hit") is None:
-                    # No usable bbox: the name came back, but nothing proves it
-                    # covers the point.
+                elif not element.get("bbox_hit"):
+                    # bbox_hit False is handled above; None/absent/0 means there
+                    # is no usable bbox: the name came back, but nothing proves
+                    # it covers the point.
                     status = "found_unverified"
                 else:
                     status = "found"

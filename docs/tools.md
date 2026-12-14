@@ -54,7 +54,7 @@ dexter_act(instruction, window?, hwnd?, x?, y?, width?, height?,
 - 连续 N 步 `impossible`/`none` 会提前中止，返回 `aborted="target_outside_capture"` 与捕获信息
 - 失败/超时默认把光标放回调用起点
 - 返回新增 `title_before` / `title_after`、`foreground_after`、`cursor_after`、`element_after` 与 `element_after_status`（用于回答「到底点中了什么」）：
-  - `element_after`：最后一个点击/滚轮落点下的 UIA 元素（`role/name/automation_id/bbox/patterns`，外加 `bbox_hit` / `point_offset`；元素没有可用 `bbox` 时这两个字段不出现）。
+  - `element_after`：最后一个点击/滚轮落点下的 UIA 元素（`role/name/automation_id/bbox/patterns/point`，外加 `bbox_hit` / `point_offset`；元素没有可用 `bbox`——缺失或退化（`right≤left` / `bottom≤top`）——时 `bbox` 仍可能原样返回，但这两个字段不出现）。
   - `element_after_status`：`found`（元素在，且它的 `bbox` 包含落点）/ `found_unverified`（元素在，但没有可用 `bbox`，核对不了落点）/ `bbox_mismatch`（元素在，但 `bbox` 不含落点——坐标空间不一致，混合 DPI 的典型症状，元素名不能当作"点中了它"的证据）/ `no_element_at_point`（落点无控件，如自绘画布、游戏）/ `no_gesture`（本轮没有点击或滚轮）/ `uia_unavailable`（UIA 查询失败，`element_after_error` 给原因）。
   - `bbox_hit` / `point_offset`：`point_offset` 是**分轴**像素距离 `[dx, dy]`——框内（含 2px 容差）为 `[0, 0]`，框外为各轴到最近边的距离。`bbox_mismatch` 除混合 DPI 外还可能是：点击后布局/滚动让元素移位（探测发生在驱动退出之后）、provider 报的是逻辑像素。先怀疑坐标空间，再怀疑点错。见 issue #31。
   - `cursor_after` 是**手势结束时**的物理光标位置；失败/中止触发的 `restore_cursor` 回滚发生在返回之后，不会体现在该字段里。

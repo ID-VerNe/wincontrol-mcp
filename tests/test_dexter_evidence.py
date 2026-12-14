@@ -123,7 +123,7 @@ def test_dexter_act_flags_bbox_mismatch(monkeypatch):
             "bbox": [0, 0, 20, 20],
             "point": [x, y],
             "bbox_hit": False,
-            "point_offset": [x, y],
+            "point_offset": [280, 380],
         },
     )
     _driver_result(
@@ -132,7 +132,7 @@ def test_dexter_act_flags_bbox_mismatch(monkeypatch):
     )
     payload = json.loads(server.dexter_act("Click 7", hwnd=42, restore_cursor=False))
     assert payload["element_after_status"] == "bbox_mismatch"
-    assert payload["element_after"]["point_offset"] == [300, 400]
+    assert payload["element_after"]["point_offset"] == [280, 380]
 
 
 def test_dexter_act_element_after_without_bbox_is_unverified(monkeypatch):
