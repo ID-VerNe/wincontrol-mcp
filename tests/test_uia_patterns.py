@@ -92,6 +92,22 @@ class _Value(_Pattern):
         return ok
 
 
+class _NoopValue(_Value):
+    """Accepts SetValue and keeps its own text - Explorer's address bar."""
+
+    def SetValue(self, value):
+        self._log("SetValue", value)
+        return True
+
+
+class _BlindValue(_Value):
+    """Raises on every read, so a read-back is impossible."""
+
+    @property
+    def Value(self):
+        raise RuntimeError("provider does not expose Value")
+
+
 class FakeControl:
     """Minimal UIA control: only the patterns you pass in are supported."""
 
@@ -229,7 +245,28 @@ def test_set_value_writes_and_reads_back(install):
     result = uia.act(1, "Width", "set_value", value="15")
     assert result["via"] == "ValuePattern"
     assert result["value"] == "15"
+    assert result["applied"] is True
     assert calls == [("Value", "SetValue", "15")]
+
+
+def test_set_value_flags_a_control_that_ignores_the_pattern(install):
+    """Explorer's address bar accepts SetValue and keeps its text (#35)."""
+    calls = []
+    install(FakeControl("地址栏", role="EditControl",
+                        value=_NoopValue(calls, value="此电脑")))
+    result = uia.act(1, "地址栏", "set_value", value=r"C:\Windows")
+    assert result["via"] == "ValuePattern"
+    assert result["value"] == "此电脑"
+    assert result["applied"] is False
+    assert calls == [("Value", "SetValue", r"C:\Windows")]
+
+
+def test_set_value_reports_unknown_when_value_is_unreadable(install):
+    install(FakeControl("Width", role="EditControl",
+                        value=_BlindValue([], value="10")))
+    result = uia.act(1, "Width", "set_value", value="15")
+    assert result["value"] is None
+    assert result["applied"] is None
 
 
 def test_set_value_can_clear_a_field(install):

@@ -24,6 +24,9 @@ MIN_SEARCH_SECONDS = 0.6
 MAX_NAME_CHARS = 200
 MIN_HIT_SCORE = 0.8
 
+# How long SetValue may take to show up in Value before it counts as a no-op.
+VALUE_SETTLE_SECONDS = 0.2
+
 # Getter name -> short label reported to the caller.
 PATTERN_GETTERS = (
     ("Invoke", "GetInvokePattern"),
@@ -665,6 +668,27 @@ def _select(ctrl, info: dict) -> dict:
     return {"via": "SelectionItemPattern", "selected": selected}
 
 
+def _read_value(pat, want: str, settle: float = VALUE_SETTLE_SECONDS) -> str | None:
+    """Read ``pat.Value`` after SetValue, re-reading while it settles.
+
+    Some providers apply the new value asynchronously (a UIA round trip right
+    after the call still sees the old text). Poll until it matches, or until
+    ``settle`` runs out, so a slow control is not misreported as a no-op.
+    """
+    readback = None
+    deadline = time.monotonic() + settle
+    while True:
+        try:
+            readback = pat.Value
+        except Exception:
+            return None
+        if readback is None or readback.strip() == want.strip():
+            return readback
+        if time.monotonic() >= deadline:
+            return readback
+        time.sleep(0.02)
+
+
 def _set_value(ctrl, info: dict, value: str) -> dict:
     pat = _pattern(ctrl, "GetValuePattern")
     if pat is None:
@@ -677,17 +701,20 @@ def _set_value(ctrl, info: dict, value: str) -> dict:
         raise RuntimeError(
             f"{info.get('name')!r} is read-only; ValuePattern.SetValue is refused by the app"
         )
-    ok, err = _call(pat.SetValue, str(value))
+    want = str(value)
+    ok, err = _call(pat.SetValue, want)
     if not ok:
         raise RuntimeError(
             f"ValuePattern.SetValue() failed on {info.get('name')!r}"
             + (f": {err}" if err else "")
         )
-    try:
-        readback = pat.Value
-    except Exception:
-        readback = None
-    return {"via": "ValuePattern", "value": readback}
+    readback = _read_value(pat, want)
+    # `applied` is None when the control exposes no readable Value: a silent
+    # no-op must not be reported as success, but neither is "cannot check" a
+    # failure. Explorer's address bar accepts SetValue and keeps its text
+    # (verified 2026-12-14), which is exactly the case this flag catches.
+    applied = None if readback is None else readback.strip() == want.strip()
+    return {"via": "ValuePattern", "value": readback, "applied": applied}
 
 
 def act(
