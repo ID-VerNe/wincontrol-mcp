@@ -115,6 +115,11 @@ def point_bbox_hit(
     if not bbox:
         return {}
     left, top, right, bottom = (int(v) for v in bbox)
+    if right <= left or bottom <= top:
+        # Degenerate rectangle: nothing to test against, and treating it as a
+        # miss would flag legitimate elements (_center/_is_visible skip these
+        # too).
+        return {}
     dx = max(left - x, x - right, 0)
     dy = max(top - y, y - bottom, 0)
     if dx <= tolerance and dy <= tolerance:
@@ -428,9 +433,10 @@ def element_from_point(x: int, y: int) -> dict | None:
 
     Returns the same ``role/name/automation_id/bbox`` shape as
     ``element_info`` plus the supported ``patterns``, the queried ``point``,
-    and ``bbox_hit`` / ``point_offset`` from ``point_bbox_hit`` - so a caller
-    can tell "this is the element under the point" from "UIA returned an
-    element whose own bbox does not contain the point" (mixed DPI). Returns
+    and ``bbox_hit`` / ``point_offset`` from ``point_bbox_hit`` (absent when
+    the element reports no usable bbox) - so a caller can tell "this is the
+    element under the point" from "UIA returned an element whose own bbox does
+    not contain the point" (mixed DPI). Returns
     None when the point resolves to no element at all (blank canvas, some
     games). Raises ``RuntimeError`` when UIA itself cannot be queried, so
     callers can tell "pointed at nothing" apart from "could not inspect at
@@ -438,15 +444,17 @@ def element_from_point(x: int, y: int) -> dict | None:
     """
     try:
         auto = _auto()
-        # uiautomation 2.0.29 exposes the hit test at module level; the
-        # GetRootControl() PaneControl has no ControlFromPoint, so the old
-        # path raised AttributeError for every point (issue #33). Prefer the
-        # module-level call, keep the root method as a fallback.
-        probe = getattr(auto, "ControlFromPoint", None)
-        if callable(probe):
-            ctrl = probe(int(x), int(y))
-        else:
-            ctrl = auto.GetRootControl().ControlFromPoint(int(x), int(y))
+        # uiautomation hit-tests through a module-level ControlFromPoint; the
+        # Control from GetRootControl() has no such method, which made every
+        # real call fail (#33). No known release needs the old path, so a
+        # missing function is an error rather than a silent fallback.
+        hit_test = getattr(auto, "ControlFromPoint", None)
+        if not callable(hit_test):
+            raise RuntimeError(
+                "uiautomation has no ControlFromPoint; hit-testing needs "
+                "uiautomation>=2.0.29"
+            )
+        ctrl = hit_test(int(x), int(y))
     except Exception as exc:
         raise RuntimeError(
             f"ControlFromPoint({int(x)}, {int(y)}) failed: "

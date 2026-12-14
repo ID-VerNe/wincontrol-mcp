@@ -3356,6 +3356,10 @@ def dexter_act(
                     # a coordinate-space symptom (mixed DPI), so the name is
                     # not evidence of what was hit (#31).
                     status = "bbox_mismatch"
+                elif element.get("bbox_hit") is None:
+                    # No usable bbox: the name came back, but nothing proves it
+                    # covers the point.
+                    status = "found_unverified"
                 else:
                     status = "found"
                 payload["element_after_status"] = status
@@ -3374,6 +3378,13 @@ def dexter_act(
                 "title_after": payload.get("title_after"),
                 "element_after": (
                     after_element.get("name") if isinstance(after_element, dict) else None
+                ),
+                # bbox_mismatch means the name is not trustworthy, so keep how
+                # far off the point was.
+                "element_after_offset": (
+                    after_element.get("point_offset")
+                    if isinstance(after_element, dict)
+                    else None
                 ),
                 "element_after_status": payload.get("element_after_status"),
             },

@@ -135,6 +135,22 @@ def test_dexter_act_flags_bbox_mismatch(monkeypatch):
     assert payload["element_after"]["point_offset"] == [300, 400]
 
 
+def test_dexter_act_element_after_without_bbox_is_unverified(monkeypatch):
+    # Element came back but with no usable bbox: nothing proves it covers the
+    # point, so "found" would overstate the evidence.
+    monkeypatch.setattr(
+        server.uia_mod,
+        "element_from_point",
+        lambda x, y: {"role": "Pane", "name": "Desktop", "bbox": None, "point": [x, y]},
+    )
+    _driver_result(
+        monkeypatch,
+        {"finished": True, "executed": [{"gesture": "left_click", "x": 300, "y": 400}]},
+    )
+    payload = json.loads(server.dexter_act("Click it", hwnd=42, restore_cursor=False))
+    assert payload["element_after_status"] == "found_unverified"
+
+
 def test_dexter_act_element_after_uia_unavailable(monkeypatch):
     def boom(x, y):
         raise RuntimeError("ControlFromPoint(5, 6) failed: COM error")
