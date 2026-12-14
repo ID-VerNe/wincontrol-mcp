@@ -1674,11 +1674,21 @@ def pattern_element(
     )
     detail = {"hwnd": wid, "action": action, "name": result["element"]["name"],
               "role": result["element"]["role"], "via": result["via"],
-              "noop": bool(result.get("noop"))}
+              "noop": bool(result.get("noop")),
+              "applied": result.get("applied")}
     if action == "set_value":
         detail.update(_text_payload(text))
     _audit("ui_pattern", detail)
-    return json.dumps({"ok": True, "title": wtitle, **result}, ensure_ascii=False)
+    payload = {"ok": True, "title": wtitle, **result}
+    if action == "set_value" and result.get("applied") is False:
+        payload["warning"] = (
+            f"SetValue() returned without error but {result['element']['name']!r} still "
+            f"reads {result.get('value')!r}: the control accepts ValuePattern and ignores "
+            "it. Explorer's address bar behaves this way in the background - activate the "
+            "field and type into it instead (keys/type_text), or navigate via the "
+            "navigation pane's SelectionItem."
+        )
+    return json.dumps(payload, ensure_ascii=False)
 
 
 @safe
@@ -2335,7 +2345,10 @@ def ui(
     actions invoke/expand/collapse/select/set_value: pure UIA patterns, no
       focus and no mouse - use these while the user is actively using the
       machine and the target window has to stay in the background.
-      set_value takes `value`; pass value="" to clear the field.
+      set_value takes `value`; pass value="" to clear the field. It reads the
+      field back: `value` is what the control now holds and `applied` says
+      whether it matches, with a `warning` when the control accepted
+      SetValue() and ignored it (Explorer's address bar does).
     max_nodes=0 uses 400 for tree and 2000 for find.
     """
     action = (action or "").strip().lower()

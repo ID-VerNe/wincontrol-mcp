@@ -165,6 +165,7 @@ ui(action, hwnd?, title?, name?, role?, depth=3, text_only=True,
 
 - 最小化窗口会先用 `SW_SHOWNOACTIVATE` 还原（不抢前台），因为最小化时没有屏幕 `bbox` 可搜。
 - `set_value` 的 `value` 可以是空串（清空输入框），不传才报错。
+- `set_value` 写完后**读回校验**：返回 `value` 是读回值，`applied` 表示是否与写入一致（`true`/`false`，控件不暴露 `Value` 时为 `null`）。`applied=false` 时结果带 `warning`——控件接受了 `SetValue()` 却没变，说明它只把 ValuePattern 当摆设（Explorer 地址栏就是这样），别把它当成写成功了。
 - `click` 的 `mode="auto"` 在前台被锁时只能模拟主键单击；`button="right"` / `double=True` 在后台会直接报错，要右键/双击请先聚焦窗口再用 `mode="mouse"`。
 - `click` 的 `focus=False`：窗口已在前台 → 物理点击；不在前台 → 走模式操作（旧版本会按像素点下去，可能点到压在上面的别的窗口）。
 
@@ -242,20 +243,35 @@ background(action, title?, hwnd?, x?, y?, button="left",
 
 物理光标不动、窗口不聚焦。传统 Win32 可靠；Chromium/Electron、自绘控件通常忽略。
 
-`key` 的定位是补上 UIA 模式操作缺的那一步"提交"：`ui(action="set_value")` 写进重命名框/地址栏后，`background(action="key", keys="enter")` 提交。目标控件按 `GetGUIThreadInfo` 取，**只接受与目标同属一个顶层窗口的焦点控件**（同一 UI 线程常挂多个顶层窗口，否则文本会打进调用方没指定的那个窗口）；取不到焦点控件时退回窗口本身，返回里带 `warning`——这时很多控件会忽略 posted 消息，不要假定成功。
+`key` 的定位是补上 UIA 模式操作缺的那一步"提交"：`ui(action="set_value")` 写进**内联重命名框**后，`background(action="key", keys="enter")` 提交。目标控件按 `GetGUIThreadInfo` 取，**只接受与目标同属一个顶层窗口的焦点控件**（同一 UI 线程常挂多个顶层窗口，否则文本会打进调用方没指定的那个窗口）；取不到焦点控件时退回窗口本身，返回里带 `warning`——这时很多控件会忽略 posted 消息，不要假定成功。
 
 限制：
 
 - 键名只发 `WM_KEYDOWN`/`WM_KEYUP`，字符依赖目标消息循环的 `TranslateMessage`；没有翻译循环的窗口（部分 Electron、自绘控件）会**静默无效**。
 - 所有 `PostMessageW` 返回值都检查：`chars`/`keydowns`/`keyups` 只统计**目标接受**的消息，被拒绝的条数在结果文本里报 `refused`（审计字段名 `failed`）；全被拒绝时结果以 `posted nothing` 开头，不要当成功。
+- 窗口在后台且该 UI 线程没有焦点控件时（从未被激活过的资源管理器窗口就是这样），`key` 会带 `no focused control in this window's thread` 的 `warning` 并把消息 post 给 frame——基本会被忽略。
 - 不支持修饰键组合（posted 消息不带键盘状态）与 IME。
 - Explorer 内联重命名的端到端提交**尚未真机验证**（要先真实新建/改名一个文件夹）。
+- **Explorer 地址栏无法用 `set_value` 导航**：`ValuePattern.SetValue()` 不报错、值不变（读回的是当前位置文本），`applied=false` 并带 `warning`。地址栏只有在进入编辑态时才接受输入，后台没有这条路径。
 
 ```text
 # 后台提交内联重命名（示例；先在临时目录验证过再用在真实文件上）
 ui(action="set_value", hwnd=..., name="新建文件夹", value="2026-12-14 20:30")
 background(action="key", hwnd=..., keys="enter")
 ```
+
+### Explorer 后台操作的真机结论（2026-12-14）
+
+不抢前台、不动光标的前提下，实测：
+
+| 目标 | 可用手段 | 结果 |
+|---|---|---|
+| 打开文件夹 | `ui(action="invoke", role="ListItem")` | ✅ 生效（本地 `C:\Users`→`VerNe`、UNC `\\Vernededesktop\h`→`漫画` 各一例，标题随之变化）。文件夹项带 `Invoke` 模式时是"打开"而不是"只选中" |
+| 上一级 | `ui(action="invoke", automation_id="upButton")` | ✅ 生效，落点 = 按钮无障碍名里写的目标 |
+| 切到导航窗格里的位置 | `ui(action="select", role="TreeItem")` | ✅ 生效（`此电脑`→`下载`），但 shell 会把窗口带到前台 |
+| 按任意路径直达 | 地址栏 `set_value` + `key("enter")` | ❌ 不可用（见上），只能前台输入 |
+
+`上一级` 跟随的是 **shell 命名空间**，不是本地目录层级：无障碍名写成 `上移到“h (\\Vernededesktop)”` 时，窗口当前视图是 UNC 路径 `\\Vernededesktop\h\...`，上移会跳到共享根 `h`，而不是 `C:\Users\VerNe`。判断方法很简单——读按钮名里的目标，或看面包屑根是不是"网络"。
 
 ## 系统
 
