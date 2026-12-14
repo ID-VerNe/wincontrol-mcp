@@ -92,6 +92,36 @@ def _center(bbox: tuple[int, int, int, int] | None) -> list[int] | None:
     return [(left + right) // 2, (top + bottom) // 2]
 
 
+# A physical point should fall inside the bbox of whatever ControlFromPoint
+# returned. When it does not, the provider mapped the point in another space
+# (mixed-DPI virtualization being the usual cause) and the element name cannot
+# be trusted as "what was clicked" - see issue #31. Two pixels absorb rounding.
+POINT_BBOX_TOLERANCE = 2
+
+
+def point_bbox_hit(
+    bbox: list[int] | tuple[int, int, int, int] | None,
+    x: int,
+    y: int,
+    tolerance: int = POINT_BBOX_TOLERANCE,
+) -> dict:
+    """Check that a queried point falls inside the bbox UIA reported for it.
+
+    Returns ``{}`` when there is no bbox to check, else ``bbox_hit`` plus
+    ``point_offset``: how far outside the nearest edge the point is, per axis
+    (``[0, 0]`` inside the tolerance). A mismatch is a coordinate-space
+    symptom, not proof that the wrong element was returned.
+    """
+    if not bbox:
+        return {}
+    left, top, right, bottom = (int(v) for v in bbox)
+    dx = max(left - x, x - right, 0)
+    dy = max(top - y, y - bottom, 0)
+    if dx <= tolerance and dy <= tolerance:
+        return {"bbox_hit": True, "point_offset": [0, 0]}
+    return {"bbox_hit": False, "point_offset": [dx, dy]}
+
+
 def _children(ctrl) -> list:
     try:
         return list(ctrl.GetChildren())
@@ -397,15 +427,26 @@ def element_from_point(x: int, y: int) -> dict | None:
     """UIA element at a physical desktop point (read-only).
 
     Returns the same ``role/name/automation_id/bbox`` shape as
-    ``element_info`` plus the supported ``patterns``. Returns None when the
-    point resolves to no element at all (blank canvas, some games). Raises
-    ``RuntimeError`` when UIA itself cannot be queried, so callers can tell
-    "pointed at nothing" apart from "could not inspect at all".
+    ``element_info`` plus the supported ``patterns``, the queried ``point``,
+    and ``bbox_hit`` / ``point_offset`` from ``point_bbox_hit`` - so a caller
+    can tell "this is the element under the point" from "UIA returned an
+    element whose own bbox does not contain the point" (mixed DPI). Returns
+    None when the point resolves to no element at all (blank canvas, some
+    games). Raises ``RuntimeError`` when UIA itself cannot be queried, so
+    callers can tell "pointed at nothing" apart from "could not inspect at
+    all".
     """
     try:
         auto = _auto()
-        root = auto.GetRootControl()
-        ctrl = root.ControlFromPoint(int(x), int(y))
+        # uiautomation 2.0.29 exposes the hit test at module level; the
+        # GetRootControl() PaneControl has no ControlFromPoint, so the old
+        # path raised AttributeError for every point (issue #33). Prefer the
+        # module-level call, keep the root method as a fallback.
+        probe = getattr(auto, "ControlFromPoint", None)
+        if callable(probe):
+            ctrl = probe(int(x), int(y))
+        else:
+            ctrl = auto.GetRootControl().ControlFromPoint(int(x), int(y))
     except Exception as exc:
         raise RuntimeError(
             f"ControlFromPoint({int(x)}, {int(y)}) failed: "
@@ -419,6 +460,7 @@ def element_from_point(x: int, y: int) -> dict | None:
     except Exception:
         info["patterns"] = []
     info["point"] = [int(x), int(y)]
+    info.update(point_bbox_hit(info.get("bbox"), int(x), int(y)))
     return info
 
 

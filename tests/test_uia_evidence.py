@@ -143,3 +143,93 @@ def test_value_of_missing_element():
     result = uia_mod.value_of(42, "Nope")
     assert result["found"] is False
     assert result["value"] is None
+
+
+def test_element_from_point_marks_bbox_hit():
+    info = uia_mod.element_from_point(10, 20)
+    assert info["bbox_hit"] is True
+    assert info["point_offset"] == [0, 0]
+
+
+def test_element_from_point_reports_point_outside_bbox():
+    # Mixed-DPI symptom (#31): ControlFromPoint answers, but with a control
+    # whose own bbox does not contain the queried physical point. The element
+    # is still returned; bbox_hit says the name is not evidence of the hit.
+    info = uia_mod.element_from_point(400, 300)
+    assert info is not None
+    assert info["name"] == "Address"
+    assert info["bbox_hit"] is False
+    assert info["point_offset"] == [300, 280]
+
+
+def test_point_bbox_hit_tolerates_rounding():
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 102, -1)["bbox_hit"] is True
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 103, 0)["bbox_hit"] is False
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 0, 0)["point_offset"] == [0, 0]
+    assert uia_mod.point_bbox_hit(None, 0, 0) == {}
+
+
+def test_element_from_point_marks_bbox_hit():
+    info = uia_mod.element_from_point(10, 20)
+    assert info["bbox_hit"] is True
+    assert info["point_offset"] == [0, 0]
+
+
+def test_element_from_point_reports_point_outside_bbox():
+    # Mixed-DPI symptom (#31): ControlFromPoint answers, but with a control
+    # whose own bbox does not contain the queried physical point. The element
+    # is still returned; bbox_hit says the name is not evidence of the hit.
+    info = uia_mod.element_from_point(400, 300)
+    assert info is not None
+    assert info["name"] == "Address"
+    assert info["bbox_hit"] is False
+    assert info["point_offset"] == [300, 280]
+
+
+def test_point_bbox_hit_tolerates_rounding():
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 102, -1)["bbox_hit"] is True
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 103, 0)["bbox_hit"] is False
+    assert uia_mod.point_bbox_hit([0, 0, 100, 20], 0, 0)["point_offset"] == [0, 0]
+    assert uia_mod.point_bbox_hit(None, 0, 0) == {}
+
+
+def test_element_from_point_prefers_module_level_hit_test(monkeypatch):
+    # uiautomation 2.0.29 only has auto.ControlFromPoint; the root PaneControl
+    # has no such method, which made every real call fail (#33).
+    calls = {"module": 0, "root": 0}
+
+    class _Root:
+        def ControlFromPoint(self, x, y):
+            calls["root"] += 1
+            return _FakeCtrl()
+
+    class _Auto:
+        def GetRootControl(self):
+            return _Root()
+
+        def ControlFromPoint(self, x, y):
+            calls["module"] += 1
+            return _FakeCtrl()
+
+    monkeypatch.setattr(uia_mod, "_auto", lambda: _Auto())
+    info = uia_mod.element_from_point(10, 20)
+    assert info["name"] == "Address"
+    assert calls == {"module": 1, "root": 0}
+
+
+def test_element_from_point_falls_back_to_root_hit_test(monkeypatch):
+    calls = {"root": 0}
+
+    class _Root:
+        def ControlFromPoint(self, x, y):
+            calls["root"] += 1
+            return _FakeCtrl()
+
+    class _Auto:
+        def GetRootControl(self):
+            return _Root()
+
+    monkeypatch.setattr(uia_mod, "_auto", lambda: _Auto())
+    info = uia_mod.element_from_point(10, 20)
+    assert info["name"] == "Address"
+    assert calls["root"] == 1

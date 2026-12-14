@@ -3349,9 +3349,16 @@ def dexter_act(
                 payload["element_after_error"] = f"{type(exc).__name__}: {exc}"
             else:
                 payload["element_after"] = element
-                payload["element_after_status"] = (
-                    "found" if element else "no_element_at_point"
-                )
+                if not element:
+                    status = "no_element_at_point"
+                elif element.get("bbox_hit") is False:
+                    # The element UIA named does not contain the click point:
+                    # a coordinate-space symptom (mixed DPI), so the name is
+                    # not evidence of what was hit (#31).
+                    status = "bbox_mismatch"
+                else:
+                    status = "found"
+                payload["element_after_status"] = status
         after_element = payload.get("element_after")
         _audit(
             "dexter_act",

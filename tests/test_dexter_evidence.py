@@ -48,6 +48,8 @@ def _isolated(monkeypatch, tmp_path):
             "automation_id": "num7Button",
             "bbox": [x, y, x + 20, y + 20],
             "point": [x, y],
+            "bbox_hit": True,
+            "point_offset": [0, 0],
         },
     )
 
@@ -107,6 +109,30 @@ def test_dexter_act_element_after_blank_area(monkeypatch):
     assert payload["element_after"] is None
     assert payload["element_after_status"] == "no_element_at_point"
     assert "element_after_error" not in payload
+
+
+def test_dexter_act_flags_bbox_mismatch(monkeypatch):
+    # The point resolves to an element whose bbox excludes it: report the
+    # coordinate-space symptom instead of claiming a confirmed hit (#31).
+    monkeypatch.setattr(
+        server.uia_mod,
+        "element_from_point",
+        lambda x, y: {
+            "role": "Button",
+            "name": "7",
+            "bbox": [0, 0, 20, 20],
+            "point": [x, y],
+            "bbox_hit": False,
+            "point_offset": [x, y],
+        },
+    )
+    _driver_result(
+        monkeypatch,
+        {"finished": True, "executed": [{"gesture": "left_click", "x": 300, "y": 400}]},
+    )
+    payload = json.loads(server.dexter_act("Click 7", hwnd=42, restore_cursor=False))
+    assert payload["element_after_status"] == "bbox_mismatch"
+    assert payload["element_after"]["point_offset"] == [300, 400]
 
 
 def test_dexter_act_element_after_uia_unavailable(monkeypatch):
