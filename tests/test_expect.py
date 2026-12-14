@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -22,6 +23,7 @@ def _isolated(monkeypatch, tmp_path):
     monkeypatch.setattr(server, "window_class", lambda wid: "CabinetWClass")
     monkeypatch.setattr(server, "window_pid", lambda wid: 100)
     monkeypatch.setattr(server, "window_rect", lambda wid: (0, 0, 800, 600))
+    monkeypatch.setattr(server, "virtual_screen", lambda: (0, 0, 1920, 1080))
     monkeypatch.setattr(
         server,
         "_foreground_snapshot",
@@ -68,10 +70,12 @@ def test_expect_window_title_contains_failure_writes_evidence(monkeypatch):
         server.expect("window", title="Downloads", title_contains="Pictures")
     )
     assert payload["ok"] is False
-    assert Path(payload["evidence"]["screenshot"]).exists()
-    assert Path(payload["evidence"]["uia"]).exists()
-    assert payload["evidence"]["screenshot"].endswith(".png")
-    assert payload["evidence"]["uia"].endswith(".json")
+    shot = Path(payload["evidence"]["screenshot"])
+    uia_path = Path(payload["evidence"]["uia"])
+    assert shot.exists() and uia_path.exists()
+    # One failure, one timestamp: both files belong to the same evidence set.
+    assert uia_path.stem == shot.stem + "_uia"
+    assert shot.suffix == ".png" and uia_path.suffix == ".json"
 
 
 def test_expect_window_timeout_waits(monkeypatch):
@@ -113,6 +117,53 @@ def test_expect_window_timeout_waits_for_close(monkeypatch):
     assert calls["n"] >= 3
 
 
+def test_expect_window_timeout_polls_title_not_just_existence(monkeypatch):
+    # The window exists immediately; only the title settles later. A predicate
+    # that stopped at "window found" would report ok=false on the first probe.
+    titles = {"n": 0}
+
+    def fake_title(wid):
+        titles["n"] += 1
+        return "Downloads" if titles["n"] < 3 else "Downloads - Renamed"
+
+    monkeypatch.setattr(server, "window_title", fake_title)
+    payload = _payload(
+        server.expect(
+            "window",
+            title="Downloads",
+            title_contains="Renamed",
+            timeout=0.5,
+            interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is True
+    assert titles["n"] >= 3
+    assert "Renamed" in payload["actual"]["title"]
+
+
+def test_expect_window_timeout_polls_state(monkeypatch):
+    states = {"n": 0}
+
+    def fake_state(wid):
+        states["n"] += 1
+        return "minimized" if states["n"] < 3 else "normal"
+
+    monkeypatch.setattr(server, "window_state", fake_state)
+    payload = _payload(
+        server.expect(
+            "window",
+            title="Downloads",
+            state="normal",
+            timeout=0.5,
+            interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is True
+    assert states["n"] >= 3
+
+
 def test_expect_dry_run_skips_evidence(monkeypatch):
     monkeypatch.setenv("WINCONTROL_DRY_RUN", "1")
     payload = _payload(
@@ -122,26 +173,48 @@ def test_expect_dry_run_skips_evidence(monkeypatch):
     assert "evidence" not in payload
 
 
-def test_expect_element_value(monkeypatch):
+def test_expect_rejects_hwnd_and_title_together():
+    with pytest.raises(ToolError, match="either hwnd or title"):
+        server.expect("window", hwnd=42, title="Downloads", evidence=False)
+
+
+def _element_reader(monkeypatch, reads):
+    """Feed successive read_element() results; the last one repeats."""
+    state = {"n": 0}
+
+    def fake_read(*args, **kwargs):
+        index = min(state["n"], len(reads) - 1)
+        state["n"] += 1
+        return reads[index]
+
     monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (42, "Downloads"))
-    monkeypatch.setattr(
-        server.uia_mod,
-        "find",
-        lambda *a, **k: {
-            "found": True,
-            "element": {"name": "New folder", "role": "ListItem"},
-            "candidates": [],
-        },
-    )
-    monkeypatch.setattr(
-        server.uia_mod,
-        "value_of",
-        lambda *a, **k: {
-            "found": True,
-            "value": "2026-12-14 10:30",
-            "readonly": False,
-        },
-    )
+    monkeypatch.setattr(server.uia_mod, "read_element", fake_read)
+    return state
+
+
+def _found(value=None, name="New folder", value_error=None):
+    return {
+        "found": True,
+        "element": {"name": name, "role": "ListItem"},
+        "candidates": [],
+        "value": value,
+        "value_error": value_error,
+        "stats": {},
+    }
+
+
+def _missing(candidates=None):
+    return {
+        "found": False,
+        "element": None,
+        "candidates": candidates or [],
+        "error": "no visible element",
+        "stats": {},
+    }
+
+
+def test_expect_element_value(monkeypatch):
+    _element_reader(monkeypatch, [_found("2026-12-14 10:30")])
     payload = _payload(
         server.expect(
             "element",
@@ -156,21 +229,7 @@ def test_expect_element_value(monkeypatch):
 
 
 def test_expect_element_value_contains_mismatch(monkeypatch):
-    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (42, "Downloads"))
-    monkeypatch.setattr(
-        server.uia_mod,
-        "find",
-        lambda *a, **k: {
-            "found": True,
-            "element": {"name": "Address bar", "role": "Edit"},
-            "candidates": [],
-        },
-    )
-    monkeypatch.setattr(
-        server.uia_mod,
-        "value_of",
-        lambda *a, **k: {"found": True, "value": "C:\\Users\\VerNe"},
-    )
+    _element_reader(monkeypatch, [_found("C:\\Users\\VerNe", name="Address bar")])
     payload = _payload(
         server.expect(
             "element",
@@ -184,16 +243,53 @@ def test_expect_element_value_contains_mismatch(monkeypatch):
     assert payload["actual"]["value"] == "C:\\Users\\VerNe"
 
 
-def test_expect_element_missing_reports_candidates(monkeypatch):
-    monkeypatch.setattr(server, "_resolve_window", lambda hwnd, title: (42, "Downloads"))
-    monkeypatch.setattr(
-        server.uia_mod,
-        "find",
-        lambda *a, **k: {
-            "found": False,
-            "candidates": [{"name": "Old folder", "role": "ListItem"}],
-        },
+def test_expect_element_timeout_waits_for_value(monkeypatch):
+    # Element appears at once, but its value only settles on the third read.
+    _element_reader(monkeypatch, [_found(""), _found("re"), _found("renamed folder")])
+    payload = _payload(
+        server.expect(
+            "element",
+            hwnd=42,
+            name="New folder",
+            value="renamed folder",
+            timeout=0.5,
+            interval=0.02,
+            evidence=False,
+        )
     )
+    assert payload["ok"] is True
+    assert payload["actual"]["value"] == "renamed folder"
+
+
+def test_expect_element_timeout_waits_for_disappearance(monkeypatch):
+    _element_reader(monkeypatch, [_found("x"), _missing()])
+    payload = _payload(
+        server.expect(
+            "element",
+            hwnd=42,
+            name="New folder",
+            exists=False,
+            timeout=0.5,
+            interval=0.02,
+            evidence=False,
+        )
+    )
+    assert payload["ok"] is True
+
+
+def test_expect_element_reports_value_error(monkeypatch):
+    _element_reader(
+        monkeypatch, [_found(None, value_error="control has no ValuePattern")]
+    )
+    payload = _payload(
+        server.expect("element", hwnd=42, name="New folder", value="x", evidence=False)
+    )
+    assert payload["ok"] is False
+    assert payload["actual"]["value_error"] == "control has no ValuePattern"
+
+
+def test_expect_element_missing_reports_candidates(monkeypatch):
+    _element_reader(monkeypatch, [_missing([{"name": "Old folder", "role": "ListItem"}])])
     payload = _payload(
         server.expect("element", hwnd=42, name="New folder", evidence=False)
     )
@@ -262,14 +358,60 @@ def test_expect_region_changed(monkeypatch, tmp_path):
     assert payload["ok"] is False
 
 
+def test_expect_region_corrupt_baseline_reports_diff_error(monkeypatch, tmp_path):
+    bad = tmp_path / "bad.png"
+    bad.write_bytes(b"not a png")
+    monkeypatch.setattr(
+        server.ImageGrab, "grab", lambda *a, **k: Image.new("RGB", (10, 8), "red")
+    )
+    payload = _payload(
+        server.expect(
+            "region", x=0, y=0, width=10, height=8, baseline=str(bad), evidence=False
+        )
+    )
+    assert payload["ok"] is False
+    assert "diff_error" in payload["actual"]
+
+
+@pytest.mark.parametrize("width,height", [(0, 8), (10, 0), (-5, 8), (10, -8)])
+def test_expect_region_rejects_non_positive_geometry(width, height):
+    with pytest.raises(ToolError, match="width/height must be > 0"):
+        server.expect("region", x=0, y=0, width=width, height=height)
+
+
+def test_expect_region_rejects_bbox_outside_desktop():
+    with pytest.raises(ToolError, match="outside the virtual desktop"):
+        server.expect(
+            "region", x=1900, y=0, width=100, height=10, fingerprint="deadbeef"
+        )
+
+
+def test_expect_region_requires_a_criterion():
+    with pytest.raises(ToolError, match="baseline or fingerprint"):
+        server.expect("region", x=0, y=0, width=10, height=8)
+
+
+def test_expect_region_requires_geometry():
+    with pytest.raises(ToolError):
+        server.expect("region", x=0, y=0)
+
+
+def test_expect_changed_requires_baseline():
+    with pytest.raises(ToolError):
+        server.expect("region", x=0, y=0, width=10, height=8, changed=True)
+
+
 def test_expect_process(monkeypatch):
     monkeypatch.setattr(
         server,
         "_list_processes",
-        lambda: [
-            {"pid": 100, "name": "explorer.exe"},
-            {"pid": 200, "name": "notepad.exe"},
-        ],
+        lambda: (
+            [
+                {"pid": 100, "name": "explorer.exe"},
+                {"pid": 200, "name": "notepad.exe"},
+            ],
+            None,
+        ),
     )
     assert _payload(server.expect("process", process="explorer", evidence=False))["ok"] is True
     assert _payload(server.expect("process", process="chrome", evidence=False))["ok"] is False
@@ -278,6 +420,44 @@ def test_expect_process(monkeypatch):
         _payload(server.expect("process", pid=100, running=False, evidence=False))["ok"]
         is False
     )
+
+
+def test_expect_process_enumeration_failure_is_undecidable(monkeypatch):
+    monkeypatch.setattr(
+        server, "_list_processes", lambda: ([], "TimeoutExpired: tasklist hung")
+    )
+    payload = _payload(server.expect("process", process="explorer", evidence=False))
+    assert payload["ok"] is False
+    assert payload["actual"]["decidable"] is False
+    assert payload["actual"]["found"] is None
+    assert "tasklist hung" in payload["actual"]["enumeration_error"]
+
+
+def test_expect_process_enumeration_failure_is_not_masked_by_running_false(monkeypatch):
+    monkeypatch.setattr(server, "_list_processes", lambda: ([], "tasklist missing"))
+    payload = _payload(
+        server.expect("process", process="explorer", running=False, evidence=False)
+    )
+    assert payload["ok"] is False
+    assert payload["actual"]["decidable"] is False
+
+
+def test_expect_process_timeout_polls(monkeypatch):
+    calls = {"n": 0}
+
+    def fake_list():
+        calls["n"] += 1
+        rows = [] if calls["n"] < 3 else [{"pid": 100, "name": "explorer.exe"}]
+        return rows, None
+
+    monkeypatch.setattr(server, "_list_processes", fake_list)
+    payload = _payload(
+        server.expect(
+            "process", process="explorer", timeout=0.5, interval=0.02, evidence=False
+        )
+    )
+    assert payload["ok"] is True
+    assert calls["n"] >= 3
 
 
 def test_expect_raise_on_fail():
@@ -297,11 +477,14 @@ def test_expect_invalid_kind():
     assert "kind must be" in str(exc.value)
 
 
-def test_expect_region_requires_geometry():
-    with pytest.raises(ToolError):
-        server.expect("region", x=0, y=0)
-
-
-def test_expect_changed_requires_baseline():
-    with pytest.raises(ToolError):
-        server.expect("region", x=0, y=0, width=10, height=8, changed=True)
+def test_evidence_prune_keeps_newest(monkeypatch, tmp_path):
+    directory = tmp_path / "evidence"
+    directory.mkdir()
+    monkeypatch.setattr(server, "EVIDENCE_DIR", str(directory))
+    for index in range(6):
+        path = directory / f"{index}.png"
+        path.write_bytes(b"x")
+        # Explicit mtimes: Windows mtime granularity would tie all six writes.
+        os.utime(path, (1_000_000 + index, 1_000_000 + index))
+    server._prune_evidence(keep=2)
+    assert sorted(p.name for p in directory.iterdir()) == ["4.png", "5.png"]

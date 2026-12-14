@@ -394,24 +394,89 @@ def find(
 
 
 def element_from_point(x: int, y: int) -> dict | None:
-    """Best-effort UIA element at a physical desktop point.
+    """UIA element at a physical desktop point (read-only).
 
-    Returns the same ``role/name/automation_id/bbox/center`` shape as
-    ``element_info`` plus the supported ``patterns``, or None when nothing
-    resolves (games, canvas surfaces, or UIA unavailable). Read-only.
+    Returns the same ``role/name/automation_id/bbox`` shape as
+    ``element_info`` plus the supported ``patterns``. Returns None when the
+    point resolves to no element at all (blank canvas, some games). Raises
+    ``RuntimeError`` when UIA itself cannot be queried, so callers can tell
+    "pointed at nothing" apart from "could not inspect at all".
     """
     try:
         auto = _auto()
         root = auto.GetRootControl()
         ctrl = root.ControlFromPoint(int(x), int(y))
-    except Exception:
-        return None
+    except Exception as exc:
+        raise RuntimeError(
+            f"ControlFromPoint({int(x)}, {int(y)}) failed: "
+            f"{type(exc).__name__}: {exc}"
+        ) from exc
     if ctrl is None:
         return None
     info = element_info(ctrl)
-    info["patterns"] = patterns(ctrl)
+    try:
+        info["patterns"] = patterns(ctrl)
+    except Exception:
+        info["patterns"] = []
     info["point"] = [int(x), int(y)]
     return info
+
+
+def read_element(
+    hwnd: int,
+    name: str,
+    role: str | None = None,
+    max_depth: int = 8,
+    max_nodes: int = 2000,
+    include_renderer: bool = True,
+    want_value: bool = False,
+) -> dict:
+    """One scan for the best match, optionally with its ValuePattern.Value.
+
+    ``find`` and ``value_of`` each re-scan and re-score, so back-to-back calls
+    can land on different controls when two scores sit near the threshold.
+    Reading element identity and value from the same control keeps an
+    assertion self-consistent.
+    """
+    rows, stats = _scan(
+        _roots(hwnd, include_renderer), name, role, 0.0, max_depth, max_nodes
+    )
+    top = _top(rows, limit=1, with_patterns=False)
+    result: dict = {
+        "found": False,
+        "element": None,
+        "candidates": [info for info, _ctrl in _top(rows)[:3]],
+        "stats": stats,
+    }
+    if not top or top[0][0]["score"] < MIN_HIT_SCORE:
+        result["error"] = f"no visible element matching {name!r}" + (
+            f" with role {role!r}" if role else ""
+        )
+        return result
+    info, ctrl = dict(top[0][0]), top[0][1]
+    info.pop("score", None)
+    result["found"] = True
+    result["element"] = info
+    if not want_value:
+        return result
+    pat = _pattern(ctrl, "GetValuePattern")
+    if pat is None:
+        result["value"] = None
+        result["value_error"] = "control has no ValuePattern"
+        return result
+    try:
+        value = pat.Value
+    except Exception as exc:
+        result["value"] = None
+        result["value_error"] = f"{type(exc).__name__}: {exc}"
+        return result
+    try:
+        readonly = bool(pat.IsReadOnly)
+    except Exception:
+        readonly = None
+    result["value"] = None if value is None else str(value)
+    result["readonly"] = readonly
+    return result
 
 
 def value_of(
@@ -425,55 +490,35 @@ def value_of(
 ) -> dict:
     """Read ``ValuePattern.Value`` from the best visible match (read-only).
 
-    Used by ``expect(element, value=...)``: ``find`` only reports the element
-    metadata, not the current value. A control without ValuePattern returns
-    ``found=True`` but ``value=None`` and an explanatory ``error``.
+    Thin wrapper over ``read_element`` kept for callers that only need the
+    value; ``expect`` uses ``read_element`` directly to avoid a second scan.
+    A control without ValuePattern reports ``found=True`` with ``value=None``
+    and an explanatory ``error``.
     """
-    rows, stats = _scan(
-        _roots(hwnd, include_renderer), name, role, timeout, max_depth, max_nodes
+    row = read_element(
+        hwnd,
+        name,
+        role=role,
+        max_depth=max_depth,
+        max_nodes=max_nodes,
+        include_renderer=include_renderer,
+        want_value=True,
     )
-    top = _top(rows, limit=1, with_patterns=False)
-    if not top or top[0][0]["score"] < MIN_HIT_SCORE:
+    if not row["found"]:
         return {
             "found": False,
             "value": None,
-            "stats": stats,
-            "candidates": [info for info, _ctrl in _top(rows)[:3]],
-            "error": f"no visible element matching {name!r}"
-            + (f" with role {role!r}" if role else ""),
+            "stats": row["stats"],
+            "candidates": row["candidates"][:3],
+            "error": row["error"],
         }
-    info, ctrl = dict(top[0][0]), top[0][1]
-    info.pop("score", None)
-    pat = _pattern(ctrl, "GetValuePattern")
-    if pat is None:
-        return {
-            "found": True,
-            "value": None,
-            "readonly": None,
-            "stats": stats,
-            "element": info,
-            "error": "control has no ValuePattern",
-        }
-    try:
-        value = pat.Value
-    except Exception as exc:
-        return {
-            "found": True,
-            "value": None,
-            "stats": stats,
-            "element": info,
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-    try:
-        readonly = bool(pat.IsReadOnly)
-    except Exception:
-        readonly = None
     return {
         "found": True,
-        "value": None if value is None else str(value),
-        "readonly": readonly,
-        "stats": stats,
-        "element": info,
+        "value": row.get("value"),
+        "readonly": row.get("readonly"),
+        "stats": row["stats"],
+        "element": row["element"],
+        "error": row.get("value_error"),
     }
 
 

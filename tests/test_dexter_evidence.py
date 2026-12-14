@@ -79,6 +79,7 @@ def test_dexter_act_reports_click_evidence(monkeypatch):
     assert payload["cursor_after"] == [10, 20]
     assert payload["element_after"]["name"] == "7"
     assert payload["element_after"]["point"] == [100, 200]
+    assert payload["element_after_status"] == "found"
 
 
 def test_dexter_act_element_after_none_without_click(monkeypatch):
@@ -92,7 +93,35 @@ def test_dexter_act_element_after_none_without_click(monkeypatch):
     )
     payload = json.loads(server.dexter_act("Click nothing", hwnd=42, restore_cursor=False))
     assert payload["element_after"] is None
+    assert payload["element_after_status"] == "no_gesture"
     assert payload["title_after"] == "Calculator"
+
+
+def test_dexter_act_element_after_blank_area(monkeypatch):
+    monkeypatch.setattr(server.uia_mod, "element_from_point", lambda x, y: None)
+    _driver_result(
+        monkeypatch,
+        {"finished": True, "executed": [{"gesture": "left_click", "x": 5, "y": 6}]},
+    )
+    payload = json.loads(server.dexter_act("Click the canvas", hwnd=42, restore_cursor=False))
+    assert payload["element_after"] is None
+    assert payload["element_after_status"] == "no_element_at_point"
+    assert "element_after_error" not in payload
+
+
+def test_dexter_act_element_after_uia_unavailable(monkeypatch):
+    def boom(x, y):
+        raise RuntimeError("ControlFromPoint(5, 6) failed: COM error")
+
+    monkeypatch.setattr(server.uia_mod, "element_from_point", boom)
+    _driver_result(
+        monkeypatch,
+        {"finished": True, "executed": [{"gesture": "left_click", "x": 5, "y": 6}]},
+    )
+    payload = json.loads(server.dexter_act("Click something", hwnd=42, restore_cursor=False))
+    assert payload["element_after"] is None
+    assert payload["element_after_status"] == "uia_unavailable"
+    assert "COM error" in payload["element_after_error"]
 
 
 def test_dexter_act_forwards_type_after_and_enter(monkeypatch):

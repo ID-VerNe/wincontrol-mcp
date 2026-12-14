@@ -93,7 +93,7 @@ wincontrol_mcp/
 | `image_diff` | 两张图逐像素比较，返回 changed_ratio、变化并集 bbox |
 | `window` | `action="list|focus|rect|state|close|to_monitor|tabs|activate_tab"`：枚举、前台、摆放、最小化/最大化、关闭、跨屏移动；`tabs`/`activate_tab` 仅 Chromium |
 | `wait` | `action="open|closed|title"`：等窗口出现、关闭或标题变化，替代固定 sleep |
-| `expect` | `kind="window|element|region|process"`：只读断言；失败返回 `ok=false` + `var/evidence/` 截图/UIA 快照 |
+| `expect` | `kind="window|element|region|process"`：只读断言；`timeout` 轮询完整谓词；失败返回 `ok=false` + `var/evidence/` 同时间戳截图/UIA 快照 |
 | `ui` | `action="tree|find|click|invoke|expand|collapse|select|set_value"`：UIA 查树、按可访问名定位；`click` 能前台就物理点击、前台被锁则降级模式操作；其余 action 纯 UIA 模式，后台窗口可用 |
 | `mouse` | `action="click|move|down|up|scroll|drag"`：鼠标全操作；click 支持 modifiers/count/interval |
 | `keys` | `action="press|send|hold|release|repeat"`：组合键、键序列、按住/释放、重复 |

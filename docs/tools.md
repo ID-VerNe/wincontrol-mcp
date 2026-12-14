@@ -53,7 +53,10 @@ dexter_act(instruction, window?, hwnd?, x?, y?, width?, height?,
 - `dry_run=True` 只返回计划目标，不点击
 - 连续 N 步 `impossible`/`none` 会提前中止，返回 `aborted="target_outside_capture"` 与捕获信息
 - 失败/超时默认把光标放回调用起点
-- 返回新增 `title_before` / `title_after`、`foreground_after`、`cursor_after`、`element_after`（最后一个点击/滚轮点下的 UIA 元素；UIA 看不到时为 `null`，用于回答「到底点中了什么」）
+- 返回新增 `title_before` / `title_after`、`foreground_after`、`cursor_after`、`element_after` 与 `element_after_status`（用于回答「到底点中了什么」）：
+  - `element_after`：最后一个点击/滚轮落点下的 UIA 元素（`role/name/automation_id/bbox/patterns`）。
+  - `element_after_status`：`found`（取到了元素）/ `no_element_at_point`（落点无控件，如自绘画布、游戏）/ `no_gesture`（本轮没有点击或滚轮）/ `uia_unavailable`（UIA 查询失败，`element_after_error` 给原因）。
+  - `cursor_after` 是**手势结束时**的物理光标位置；失败/中止触发的 `restore_cursor` 回滚发生在返回之后，不会体现在该字段里。
 
 ## 窗口与等待
 
@@ -119,10 +122,12 @@ expect(kind, hwnd?, title?, exists=True, state="visible", title_contains="",
 | `region` | `x/y/width/height` | `fingerprint` 精确比对；`baseline` + `changed=True/False` 做像素变化断言；`threshold` 是逐通道差阈值 |
 | `process` | `pid` 或 `process` | 按 `tasklist` 的 image name 判断 `running`；`process="explorer"` 自动补 `.exe` |
 
-- `timeout>0` 时 `window` / `element` / `process` 轮询到满足或超时；`region` 不轮询。`window` 的 `exists=False` 会等窗口消失。
-- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与 `_uia.json`（窗口/元素场景），结果里带路径；`evidence=False` 可关闭。
+- `timeout>0` 时 `window` / `element` / `process` 轮询到**完整谓词**成立或超时，而不是"窗口一出现就返回"：`state`/`title_contains`/`value`/`running` 每轮重新判定。`region` 不轮询。`window` 的 `exists=False` 会等窗口消失，`element` 的 `exists=False` 会等控件消失。
+- `process` 枚举失败（`tasklist` 缺失/超时/非零退出）时 `actual.decidable=false`、`actual.found=null`、`actual.enumeration_error` 给原因，`ok=false`：**"看不到"不等于"进程已退出"**，不要按退出处理。
+- 失败默认写 `var/evidence/<时间戳>_<kind>.png` 与同时间戳的 `_uia.json`（窗口/元素场景），一次失败共用同一个 stamp；结果里带绝对路径。目录默认保留最近 200 个文件（`WINCONTROL_EVIDENCE_KEEP` 可调），超出按 mtime + 文件名淘汰最旧。
 - `WINCONTROL_DRY_RUN=1` 下不写证据（整条路径只读）。
 - `raise_on_fail=True` 把失败变成 `ToolError`，内容仍是上面的 JSON；默认返回 `ok=false`，让 agent 自己分支或重试。
+- **参数错误与断言失败严格分开**：`ok=false` 只表示"UI 不在期望状态"。`width/height ≤ 0`、bbox 超出虚拟桌面、`region` 既无 `fingerprint` 也无 `baseline`、`hwnd` 与 `title` 同时传 → 直接 `ToolError`，不会被伪装成一个断言失败。
 
 ## UI Automation
 
